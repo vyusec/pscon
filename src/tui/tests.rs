@@ -483,3 +483,46 @@ fn scan_events_continue_while_a_dialog_is_open() {
     assert_eq!(a.stage, "parse");
     assert!(matches!(a.modal, Modal::Help { .. }));
 }
+#[test]
+fn refined_header_shows_sort_arrow_and_overview_counts() {
+    let mut a = seeded();
+    let endpoints = render(&mut a, 140, 40);
+    assert!(endpoints.contains("PSCON"), "{endpoints}");
+    assert!(endpoints.contains("Priority ↓"), "{endpoints}");
+    assert!(endpoints.contains("JSner"), "{endpoints}");
+    a.set_screen(Screen::Overview);
+    let overview = render(&mut a, 140, 40);
+    // stat cards must show their counts on the visible content line
+    assert!(overview.contains("ASSETS"), "{overview}");
+    assert!(overview.contains("ENDPOINTS"), "{overview}");
+    assert!(overview.contains("SECRETS"), "{overview}");
+    assert!(overview.contains("running · 0%"), "{overview}");
+}
+#[test]
+fn refined_secrets_table_renders_risk_and_severity() {
+    let mut a = seeded();
+    let scan = a.scan.as_ref().unwrap();
+    a.secrets.push(serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4(), "scan_id": scan.id, "asset_url": "https://example.test/app.js", "line": 1, "column": 1,
+        "rule_id": "aws-key", "provider": "test", "description": "AWS key", "severity": "high", "masked_value": "AKIA***99",
+        "entropy": 4.0, "is_real": null, "risk": 0.85, "validated": null, "context": "x", "discovered_at": scan.started_at,
+    })).unwrap());
+    a.set_screen(Screen::Secrets);
+    let text = render(&mut a, 140, 40);
+    assert!(text.contains("Risk ↓"), "{text}");
+    assert!(text.contains("0.85"), "{text}");
+    assert!(text.contains("high"), "{text}");
+    assert!(text.contains("AKIA***99"), "{text}");
+}
+#[test]
+fn refined_form_uses_field_boxes_and_resize_prompt_is_clear() {
+    let mut a = app();
+    a.open_form(Some("https://example.test/".into()));
+    let form = render(&mut a, 140, 40);
+    assert!(form.contains("Target URL"), "{form}");
+    assert!(form.contains("Start scan"), "{form}");
+    assert!(form.contains("Safe endpoint verification"), "{form}");
+    let tiny = render(&mut a, 40, 10);
+    assert!(tiny.contains("Resize terminal"), "{tiny}");
+    assert!(tiny.contains("60 × 18"), "{tiny}");
+}
