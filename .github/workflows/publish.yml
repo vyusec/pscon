@@ -74,29 +74,27 @@ jobs:
           test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           git merge-base --is-ancestor HEAD origin/main
           python3 scripts/check-release.py --tag "$RELEASE_TAG"
-      - name: Install the pinned Rust toolchain
-        run: rustup show
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-ci
-          restore-keys: rust-${{ runner.os }}-
+          cache-key-suffix: ci
       - name: Check whether this exact revision is already published
         id: registry
         run: python3 scripts/registry-status.py >> "$GITHUB_OUTPUT"
-      - name: Publish to crates.io
+      - name: Preflight the crates.io credential
         if: steps.registry.outputs.published != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo 'Configure CARGO_REGISTRY_TOKEN in the crates-io environment.'
+            echo "::error::CARGO_REGISTRY_TOKEN is not set. Add it under Settings → Environments → crates-io → Environment secrets (see docs/publishing.md)."
             exit 1
           fi
-          cargo publish --package pscon --locked --registry crates-io
+          echo "CARGO_REGISTRY_TOKEN is configured (value hidden)."
+      - name: Publish to crates.io
+        if: steps.registry.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --package pscon --locked --registry crates-io
       - name: Verify the registry revision after publishing
         run: python3 scripts/registry-status.py --require-published
       - name: Build the CLI release bundle
