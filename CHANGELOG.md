@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2 (2026-12-11)
+
+## What's Changed
+* ci: Rust gates (MSRV/stable, docs, release, coverage) + crates.io publish hardening by @vegeta2op in https://github.com/vyusec/pscon/pull/17
+* feat(tui): refine console UI layout and styling by @vegeta2op in https://github.com/vyusec/pscon/pull/18
+* fix(release): land version bump via PR so it works with protected main by @vegeta2op in https://github.com/vyusec/pscon/pull/19
+* fix(release): grant prepare job pull-requests: write by @vegeta2op in https://github.com/vyusec/pscon/pull/20
+
+
+**Full Changelog**: https://github.com/vyusec/pscon/compare/v0.1.1...v0.1.2
+
 ## 0.1.1 (2026-11-19)
 
 ## What's Changed
