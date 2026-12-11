@@ -43,9 +43,16 @@ branch protection:
 | Job | Checks |
 | --- | --- |
 | Lint | version/lockfile/changelog consistency, `cargo fmt --check`, `cargo clippy -D warnings` |
-| Test | `cargo test --locked --all-features` |
+| Test | `cargo test --locked --all-features` (unit + integration + doc tests) |
+| Toolchains | tests on the MSRV pin (1.98.0, kept in sync with `rust-version`) and on latest stable |
+| Docs | `cargo doc --no-deps` with warnings as errors |
+| Release build | `cargo check --release` + `cargo build --release` (LTO/strip profile) |
 | Dependencies | `Cargo.lock` committed and current, `cargo deny check` |
 | Verify registry archive | `cargo package` builds the exact crate crates.io receives |
+| Coverage | `cargo llvm-cov` summary + HTML artifact (advisory only, never blocks) |
+
+Toolchain install and caching are shared via the `.github/actions/setup-rust`
+composite action.
 
 ## Dependency tracking
 
@@ -71,7 +78,8 @@ The `crates-io` GitHub environment supplies `CARGO_REGISTRY_TOKEN`, authorized t
 publish `pscon`. Keep it in environment secrets; it is never committed. The
 existing local Cargo credential has been configured there for initial setup.
 Rotate it in that environment when needed. Trusted publishing can replace this
-credential later without changing version control or release commands.
+credential later without changing version control or release commands. See
+[Environment variables](environments.md) for setup and rotation steps.
 
 Workflow permissions are read-only by default. Only the release preparation job
 can commit/tag and only the publisher can access the registry environment.

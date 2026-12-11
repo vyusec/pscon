@@ -26,6 +26,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   RUSTFLAGS: -D warnings
+  # Docs must build warning-free: broken intra-doc links fail the docs job.
+  RUSTDOCFLAGS: -D warnings
 
 jobs:
   lint:
@@ -37,21 +39,14 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-lint
-          restore-keys: rust-${{ runner.os }}-
+          cache-key-suffix: lint
       - name: Check version, lockfile, and changelog consistency
         run: python3 scripts/check-release.py
       - name: Check formatting
         run: cargo fmt --check
-      - name: Clippy
+      - name: Clippy (all targets, all features)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   test:
@@ -63,18 +58,86 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key-suffix: test
+      - name: Test (unit + integration + doc tests)
+        run: cargo test --locked --all-features
+
+  branches:
+    name: Toolchains (MSRV + stable)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MSRV: the pinned toolchain from rust-toolchain.toml (1.98.0).
+          # Keep rust-version in Cargo.toml in sync with this pin.
+          - toolchain: '1.98.0'
+            label: MSRV 1.98
+          # Latest stable: catches regressions from new compiler lints and
+          # language changes before users hit them.
+          - toolchain: stable
+            label: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install ${{ matrix.label }} toolchain
+        run: |
+          if [ "${{ matrix.toolchain }}" = stable ]; then
+            rustup toolchain install stable --profile minimal --component clippy,rustfmt
+            rustup override set stable
+          else
+            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --component clippy,rustfmt
+            rustup override set "${{ matrix.toolchain }}"
+          fi
+          rustc --version
+          cargo --version
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-test
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-branches-${{ matrix.toolchain }}
           restore-keys: rust-${{ runner.os }}-
-      - name: Test
+      - name: Test on ${{ matrix.label }}
         run: cargo test --locked --all-features
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key-suffix: docs
+      - name: Build documentation (warnings as errors)
+        run: cargo doc --locked --no-deps --all-features
+
+  release-build:
+    name: Release build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key-suffix: release
+      - name: Check the release profile (LTO, codegen-units, strip)
+        run: cargo check --release --locked --all-features --all-targets
+      - name: Build the release binary
+        run: cargo build --release --locked --all-features
 
   dependencies:
     name: Dependencies (advisories, licenses, bans, sources)
@@ -105,24 +168,45 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-package
-          restore-keys: rust-${{ runner.os }}-
+          cache-key-suffix: package
       - name: Build and verify the crate exactly as crates.io will receive it
         run: cargo package --package pscon --locked --registry crates-io
 
-  # Single required status for branch protection: passes only if every job passed.
+  coverage:
+    name: Coverage (report only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    # Advisory only: never blocks the aggregator, but the report is uploaded
+    # as an artifact so coverage regressions stay visible in PRs.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-llvm-cov@0.8.5
+      - name: Generate coverage summary
+        run: cargo llvm-cov --locked --all-features --summary-only
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: target/llvm-cov/html/
+          if-no-files-found: ignore
+
+  # Single required status for branch protection: passes only if every
+  # required job passed. Coverage is intentionally excluded (advisory only).
   ci-ok:
     name: CI passed
     if: always()
-    needs: [lint, test, dependencies, package]
+    needs: [lint, test, branches, docs, release-build, dependencies, package]
     runs-on: ubuntu-24.04
     steps:
       - name: Require all CI jobs to succeed
