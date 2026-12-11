@@ -195,7 +195,7 @@ jobs:
         run: cargo llvm-cov --locked --all-features --summary-only
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@330f5978b8c62e93f4ad1257b20c7418 # v7.0.0
+        uses: actions/upload-artifact@0c366cb4fc8897159c94880f94b55bc716ad6a66 # v7.0.2
         with:
           name: coverage
           path: target/llvm-cov/html/
