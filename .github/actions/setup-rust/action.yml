@@ -1,0 +1,29 @@
+name: Setup Rust toolchain and cache
+description: Install the pinned rust-toolchain.toml toolchain and restore the Cargo cache.
+
+inputs:
+  cache-key-suffix:
+    description: Per-job cache discriminator (e.g. lint, test, msrv).
+    required: true
+    type: string
+  cache-paths:
+    description: Extra cache paths beyond the Cargo registry/git caches.
+    required: false
+    type: string
+    default: |
+      ~/.cargo/registry
+      ~/.cargo/git
+      target
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      run: rustup show
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.cache-paths }}
+        key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ inputs.cache-key-suffix }}
+        restore-keys: rust-${{ runner.os }}-
