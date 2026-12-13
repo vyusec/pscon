@@ -35,7 +35,13 @@ impl App {
         self.scan_running = true;
         self.status = "processing extension snapshot".into();
         let engine = self.engine.clone();
-        let options = self.scan_options.clone();
+        // Snapshot-triggered scans use config defaults, NOT whatever the
+        // operator last toggled in the manual scan form: a browser
+        // snapshot must not silently inherit (or leak) form-only choices
+        // such as enabling live secret verification or archive hunting
+        // for a target the user never typed in. Manual scans started
+        // from the form keep using `self.scan_options` (see start_scan).
+        let options = ScanOptions::from_config(&self.config);
         self.scan_task = Some(tokio::spawn(async move {
             engine.run_snapshot(snapshot, options).await
         }));

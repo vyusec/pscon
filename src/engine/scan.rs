@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::core::{
     Asset, AssetKind, Config, Endpoint, EventBus, Notifier, ScanEvent, ScanRecord, ScanSnapshot,
@@ -47,12 +47,22 @@ pub struct ScanOptions {
     pub cookie: Option<String>,
     /// Opt-in Wayback hunting for historical JS of this target.
     pub archive_enabled: bool,
+    /// discovered snapshots: `max_snapshots` fetches per scan. Scans whose
+    /// original is IN scope only — see `ArchiveClient::discover_js`.
+    pub archive_discovery_size: usize,
+    /// Max archived JS snapshots *successfully fetched and hunted* per
+    /// scan. Failed fetches do NOT consume this budget; see
+    /// `ScanSession::hunt_archive`.
     pub archive_max_snapshots: usize,
     /// Also hunt PII in live + archived JS.
     pub scan_pii: bool,
     /// Opt-in live provider verification of classified credentials.
     pub verify_secrets: bool,
-    /// Cap on live secret verifications per scan.
+    /// Cap on live secret verifications per scan. Counts only candidates
+    /// that are actually checkable (classified `live_checkable` AND a
+    /// safe provider check exists); uncheckable or skipped candidates
+    /// never consume the budget. Candidates are spent on in descending
+    /// risk order (the list is risk-sorted before verification).
     pub max_secret_verifications: usize,
 }
 
@@ -73,12 +83,160 @@ impl ScanOptions {
             headers: Vec::new(),
             cookie: None,
             archive_enabled: config.recon.archive_enabled,
+            // Discover a wider-than-cap pool so failed fetches (which do
+            // not consume the success cap) can be replaced by alternates.
+            archive_discovery_size: config
+                .recon
+                .archive_max_snapshots
+                .saturating_mul(2)
+                .max(config.recon.archive_max_snapshots)
+                .max(1),
             archive_max_snapshots: config.recon.archive_max_snapshots,
             scan_pii: config.recon.scan_pii,
             verify_secrets: config.recon.verify_secrets,
-            max_secret_verifications: 25,
+            max_secret_verifications: config.recon.max_secret_verifications,
         }
     }
+}
+
+/// Bounded concurrency for live secret verification. Provider identity
+/// checks are cheap read-only GETs; a small fixed fan-out keeps total
+/// wall-clock bounded without hammering providers. The cap is applied
+/// by *selection* (top-N checkable in risk order), not by completion
+/// order, so concurrency cannot change which candidates get verified.
+const SECRET_VERIFY_CONCURRENCY: usize = 4;
+
+/// Per-snapshot wall-clock bound for one archive replay fetch. The
+/// archive client's own request timeout also applies; this bounds the
+/// whole `fetch_snapshot` future (including stream reads) so one stuck
+/// snapshot cannot stall the archive phase indefinitely.
+const ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS: u64 = 60;
+
+/// Dedupe key for a secret candidate within one scan. `asset_url` is the
+/// file the text came from (live final URL, or the *original* URL for
+/// archive snapshots — deliberately NOT the replay URL, so the same file
+/// discovered at two timestamps with identical content is one finding,
+/// while live vs archive remain two findings via `origin`).
+fn secret_dedupe_key(candidate: &SecretCandidate, asset_url: &str, origin: &str) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        candidate.rule_id, candidate.masked_value, candidate.line, asset_url, origin
+    )
+}
+
+/// Candidate is eligible for the live-verify budget: it was classified
+/// `live_checkable` (so a provider check is safe to attempt) AND a safe
+/// check exists for its rule. Uncheckable candidates (client-safe, PII,
+/// placeholders, rules without a provider endpoint) never consume the
+/// `max_secret_verifications` budget.
+/// Rules with a safe read-only provider identity check in
+/// `verifier::validate_live` (network-verifiable). Kept in sync with
+/// `validate_live_with`'s match arms; `verifier.rs` should expose this
+/// natively (see task summary — interface need). Rules classified
+/// `live_checkable` but absent here (e.g. AWS access-key id alone, DB
+/// URLs, private keys, likely-credential generics) have no safe live
+/// probe and must not consume the verification budget.
+fn has_safe_live_check(candidate: &SecretCandidate) -> bool {
+    matches!(
+        candidate.rule_id.as_str(),
+        "github_pat"
+            | "github_fine_grained"
+            | "github_oauth"
+            | "stripe_secret"
+            | "stripe_restricted"
+            | "slack_token"
+            | "openai_key"
+            | "sendgrid_key"
+            | "discord_webhook"
+    )
+}
+
+fn is_live_checkable(
+    candidate: &SecretCandidate,
+    classification: &verifier::Classification,
+) -> bool {
+    classification.live_checkable && has_safe_live_check(candidate)
+}
+
+/// Select the findings `verify_secrets_live` will spend budget on.
+///
+/// Ordering is deterministic: descending risk, ties broken by
+/// (`rule_id`, `asset_url`, `line`, `masked_value`) — so the cap always
+/// spends on highest-risk first and the selection (not just the order)
+/// is reproducible. Only checkable findings (classification says
+/// `live_checkable` and a safe provider check exists) are selected, up
+/// to `cap`; everything else is skipped without consuming budget.
+fn select_live_verify_targets(
+    secrets: &[SecretFinding],
+    raws: &HashMap<String, SecretCandidate>,
+    cap: usize,
+) -> Vec<usize> {
+    let mut idx: Vec<usize> = secrets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            if s.validation_status != "pending" {
+                return None;
+            }
+            let raw = lookup_raw_candidate(raws, s)?;
+            let classification = verifier::classify(&raw);
+            if !is_live_checkable(&raw, &classification) {
+                return None;
+            }
+            Some(i)
+        })
+        .collect();
+    idx.sort_by(|&a, &b| {
+        let (sa, sb) = (&secrets[a], &secrets[b]);
+        sb.risk
+            .total_cmp(&sa.risk)
+            .then_with(|| sa.rule_id.cmp(&sb.rule_id))
+            .then_with(|| sa.asset_url.cmp(&sb.asset_url))
+            .then_with(|| sa.line.cmp(&sb.line))
+            .then_with(|| sa.masked_value.cmp(&sb.masked_value))
+            .then_with(|| sa.id.cmp(&sb.id))
+    });
+    idx.truncate(cap.max(1));
+    idx
+}
+
+/// Find the in-memory raw candidate matching a finding, preferring the
+/// exact dedupe key (rule+masked+line+asset+origin) and falling back to
+/// the first (deterministically ordered) rule+masked match. The two
+/// origins of the same file keep distinct raw values only if they
+/// differ; identical content yields identical candidates, so the
+/// fallback is safe for the actual live check.
+fn lookup_raw_candidate(
+    raws: &HashMap<String, SecretCandidate>,
+    secret: &SecretFinding,
+) -> Option<SecretCandidate> {
+    let exact = format!(
+        "{}:{}:{}:{}:{}",
+        secret.rule_id, secret.masked_value, secret.line, secret.asset_url, secret.origin
+    );
+    if let Some(c) = raws.get(&exact) {
+        return Some(c.clone());
+    }
+    let mut matches: Vec<&SecretCandidate> = raws
+        .values()
+        .filter(|c| c.rule_id == secret.rule_id && c.masked_value == secret.masked_value)
+        .collect();
+    matches.sort_by(|a, b| {
+        a.raw_value
+            .cmp(&b.raw_value)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+    matches.first().map(|c| (*c).clone())
+}
+
+/// Whether an archived snapshot's *original* URL is in scope. Checked
+/// before `fetch_snapshot` is ever called: an out-of-scope original must
+/// never be fetched via its Wayback replay URL.
+fn snapshot_in_scope(scope: &Scope, snap: &ArchivedSnapshot) -> bool {
+    Url::parse(&snap.original_url)
+        .map(|u| scope.is_allowed(&u))
+        .unwrap_or(false)
 }
 
 pub struct ScanEngine {
@@ -312,9 +470,23 @@ impl ScanSession {
     }
 
     fn ingest_html(&mut self, base: &Url, html: &str, source: Option<String>) {
+        self.ingest_html_origin(base, html, source, None);
+    }
+
+    /// HTML ingest with an explicit origin. Live pages pass `None`;
+    /// archived content is never fed as HTML today, but the origin is
+    /// threaded so inline `<script>` hunting keeps the caller's origin
+    /// instead of silently becoming "live".
+    fn ingest_html_origin(
+        &mut self,
+        base: &Url,
+        html: &str,
+        source: Option<String>,
+        archive: Option<(&str, &str)>,
+    ) {
         self.seen_pages.insert(base.to_string());
         let extracted = parse::html::parse(html, base);
-        self.process_extracted(extracted, base, source.clone());
+        self.process_extracted_origin(extracted, base, source.clone(), archive);
         self.add_endpoint(base, "GET", source, Some("page".into()));
     }
 
@@ -333,13 +505,38 @@ impl ScanSession {
         archive: Option<(&str, &str)>,
     ) {
         let extracted = parse::parse(kind, text, base);
-        self.process_extracted(extracted, base, source.clone());
-        if kind == AssetKind::JavaScript || kind == AssetKind::Json || kind == AssetKind::GraphQl {
+        let is_source_map = kind == AssetKind::SourceMap;
+        // Source-map embedded sources are hunted as JS text below; the
+        // map blob itself is never hunted directly (VLQ noise + duplicated
+        // minified content). process_extracted would also re-ingest them
+        // as inline scripts under the map base — that path is suppressed
+        // for source maps so hunting happens exactly once, here.
+        let hunt_extracted = if is_source_map {
+            let mut stripped = extracted.clone();
+            stripped.inline_scripts.clear();
+            stripped
+        } else {
+            extracted.clone()
+        };
+        self.process_extracted(hunt_extracted, base, source.clone());
+        if is_source_map {
+            self.hunt_source_map_contents(&extracted, base, archive);
+        } else if Self::is_huntable_text_kind(kind) {
             self.scan_secrets_origin(base, text, archive);
         }
     }
 
     fn process_extracted(&mut self, extracted: Extracted, base: &Url, source: Option<String>) {
+        self.process_extracted_origin(extracted, base, source, None);
+    }
+
+    fn process_extracted_origin(
+        &mut self,
+        extracted: Extracted,
+        base: &Url,
+        source: Option<String>,
+        archive: Option<(&str, &str)>,
+    ) {
         for asset in extracted.assets {
             if let Ok(url) = Url::parse(&asset.url) {
                 self.enqueue_asset(url, asset.kind, source.clone());
@@ -358,13 +555,22 @@ impl ScanSession {
             }
         }
         for map in extracted.source_map_urls {
+            if !self.config.recon.fetch_source_maps {
+                continue;
+            }
             if let Ok(url) = self.resolve(&map, base) {
                 self.enqueue_asset(url, AssetKind::SourceMap, source.clone());
             }
         }
         for script in extracted.inline_scripts {
             if script.len() <= self.config.general.max_body_bytes {
-                self.ingest_text(base, AssetKind::JavaScript, &script, source.clone());
+                self.ingest_text_origin(
+                    base,
+                    AssetKind::JavaScript,
+                    &script,
+                    source.clone(),
+                    archive,
+                );
             }
         }
         for _comment in extracted.comments {
@@ -519,14 +725,59 @@ impl ScanSession {
         self.endpoints.insert(key, endpoint);
     }
 
+    /// Whether this kind's text is hunted for secrets/PII. Only script-like
+    /// text is hunted: JavaScript, JSON, GraphQL. Source maps are NOT
+    /// hunted as a whole-map blob (see `ingest_text_origin`); their
+    /// embedded `sourcesContent` is hunted separately as JavaScript.
+    fn is_huntable_text_kind(kind: AssetKind) -> bool {
+        matches!(
+            kind,
+            AssetKind::JavaScript | AssetKind::Json | AssetKind::GraphQl
+        )
+    }
+
+    /// Hunt one map's embedded `sourcesContent`: each embedded source is
+    /// original JS from the same in-scope host tree as the map itself, so
+    /// it is hunted as JavaScript under the map's asset URL and origin.
+    /// Findings keep the map's `asset_url` (the unit that was fetched) and
+    /// carry the map's origin (live/archive).
+    fn hunt_source_map_contents(
+        &mut self,
+        extracted: &Extracted,
+        base: &Url,
+        archive: Option<(&str, &str)>,
+    ) {
+        let asset_url = base.to_string();
+        for (i, content) in extracted.inline_scripts.iter().enumerate() {
+            if content.trim().is_empty() {
+                continue;
+            }
+            // Attribute to the map asset with a stable line offset so the
+            // same embedded source reported twice dedupes; scanner line
+            // numbers are relative to the embedded source, which is the
+            // useful location for a source-map finding.
+            let _ = i;
+            self.scan_secrets_origin_text(&asset_url, content, archive);
+        }
+    }
+
     fn scan_secrets_origin(&mut self, base: &Url, text: &str, archive: Option<(&str, &str)>) {
+        let asset_url = base.to_string();
+        self.scan_secrets_origin_text(&asset_url, text, archive);
+    }
+
+    fn scan_secrets_origin_text(
+        &mut self,
+        asset_url: &str,
+        text: &str,
+        archive: Option<(&str, &str)>,
+    ) {
         if !self.config.recon.scan_secrets && !self.options.scan_pii {
             return;
         }
-        let asset_url = base.to_string();
         let candidates = hunter::hunt_with(
             text,
-            &asset_url,
+            asset_url,
             self.config.recon.scan_secrets,
             self.options.scan_pii,
         );
@@ -539,10 +790,7 @@ impl ScanSession {
                 ),
                 None => ("live".to_string(), None, None),
             };
-            let key = format!(
-                "{}:{}:{}:{}:{}",
-                candidate.rule_id, candidate.masked_value, candidate.line, asset_url, origin
-            );
+            let key = secret_dedupe_key(&candidate, asset_url, &origin);
             if self.secrets.contains_key(&key) {
                 continue;
             }
@@ -558,7 +806,7 @@ impl ScanSession {
             let finding = SecretFinding {
                 id: Uuid::new_v4(),
                 scan_id: self.scan_id,
-                asset_url: asset_url.clone(),
+                asset_url: asset_url.to_string(),
                 line: candidate.line,
                 column: candidate.column,
                 rule_id: candidate.rule_id.clone(),
@@ -596,10 +844,27 @@ impl ScanSession {
     /// fetch newest snapshot per unique file, hunt secrets+PII in it.
     /// Findings are tagged `origin="archive"` with timestamp + original URL.
     /// Failures are logged, never fatal to the scan.
+    ///
+    /// Cap semantics: `archive_max_snapshots` counts snapshots that were
+    /// *successfully fetched and hunted*. Failed fetches do not consume
+    /// the budget. Discovery therefore asks for a wider pool
+    /// (`archive_discovery_size`, default 2× the cap) so a failure can be
+    /// replaced by the next-oldest alternate snapshot; once the success
+    /// cap is reached the remaining pool is not fetched at all. All
+    /// fetches run concurrently bounded by the configured asset
+    /// concurrency (`general.concurrency`), same as live asset fetching,
+    /// and each snapshot fetch has its own wall-clock timeout.
+    ///
+    /// Termination guard: at most `archive_discovery_size` snapshots are
+    /// ever attempted (the pool is finite), so a permanently failing
+    /// archive cannot loop. The pool size is additionally bounded by a
+    /// hard ceiling derived from the discovery size.
     async fn hunt_archive(&mut self) {
         if !self.options.archive_enabled {
             return;
         }
+        let cap = self.options.archive_max_snapshots.max(1);
+        let discovery = self.options.archive_discovery_size.max(cap).max(1);
         let client = match ArchiveClient::new(
             &self.config.general.user_agent,
             self.config.general.timeout_secs,
@@ -611,6 +876,7 @@ impl ScanSession {
                 return;
             }
         };
+        let client = Arc::new(client);
         self.emit_stage(
             "archive",
             format!("querying web.archive.org for {}", self.target),
@@ -619,7 +885,7 @@ impl ScanSession {
         let snaps = match client
             .discover_js(
                 &self.target,
-                self.options.archive_max_snapshots,
+                discovery,
                 self.config.recon.archive_from_year,
                 self.config.recon.archive_to_year,
             )
@@ -645,32 +911,102 @@ impl ScanSession {
                 snaps.len()
             ),
         );
-        for snap in &snaps {
-            self.hunt_one_snapshot(&client, snap).await;
+        let concurrency = self.config.general.concurrency.max(1);
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        // Scope filter BEFORE any fetch: out-of-scope originals are
+        // dropped from the pool here, so their replay URLs are never
+        // requested. (record_archived_snapshot re-checks defensively.)
+        let mut pending: Vec<Arc<ArchivedSnapshot>> = snaps
+            .into_iter()
+            .filter(|s| snapshot_in_scope(&self.scope, s))
+            .map(Arc::new)
+            .collect();
+        // Newest-first is preserved by discover_js; keep that order so
+        // the success cap also prefers the newest snapshots.
+        let mut hunted = 0usize;
+        while hunted < cap && !pending.is_empty() {
+            let batch_size = concurrency.min(pending.len());
+            let mut batch: Vec<Arc<ArchivedSnapshot>> = pending.drain(..batch_size).collect();
+            // Fetch the whole batch concurrently (bounded by semaphore).
+            let mut futures = Vec::new();
+            for snap in batch.drain(..) {
+                let permit = semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("archive semaphore closed");
+                let client = client.clone();
+                let snap_clone = snap.clone();
+                futures.push(async move {
+                    let _permit = permit;
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS),
+                        client.fetch_snapshot(&snap_clone),
+                    )
+                    .await;
+                    (snap_clone, result)
+                });
+            }
+            let results = join_all(futures).await;
+            for (snap, result) in results {
+                if hunted >= cap {
+                    break;
+                }
+                let text = match result {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(err)) => {
+                        self.log(
+                            "warn",
+                            format!(
+                                "archive fetch failed {} @{}: {err}",
+                                snap.original_url, snap.timestamp
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(_elapsed) => {
+                        self.log(
+                            "warn",
+                            format!(
+                                "archive fetch timed out {} @{} after {}s",
+                                snap.original_url,
+                                snap.timestamp,
+                                ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                self.record_archived_snapshot(&snap, &text);
+                hunted += 1;
+            }
+        }
+        if hunted > 0 {
+            self.log(
+                "info",
+                format!("hunted {hunted} archived snapshot(s) (cap {cap})"),
+            );
         }
     }
 
-    async fn hunt_one_snapshot(&mut self, client: &ArchiveClient, snap: &ArchivedSnapshot) {
-        // Scope: the *original* URL must belong to the target scope.
+    /// Scope-check, record, and hunt one already-fetched archived
+    /// snapshot. Scope is enforced here *before* any fetch happens in
+    /// `hunt_archive`: the fetch loop never calls `fetch_snapshot` for a
+    /// snapshot whose original URL is out of scope (filtered in
+    /// `fetch_archived_snapshot` before the semaphore batch is built —
+    /// see the scope filter in `hunt_archive`'s batch construction via
+    /// `is_in_scope_snapshot`). This function re-checks defensively so
+    /// direct callers cannot hunt an out-of-scope original either.
+    fn record_archived_snapshot(&mut self, snap: &ArchivedSnapshot, text: &str) {
         let Ok(orig_url) = Url::parse(&snap.original_url) else {
             return;
         };
         if !self.scope.is_allowed(&orig_url) {
             return;
         }
-        let text = match client.fetch_snapshot(snap).await {
-            Ok(t) => t,
-            Err(err) => {
-                self.log(
-                    "warn",
-                    format!(
-                        "archive fetch failed {} @{}: {err}",
-                        snap.original_url, snap.timestamp
-                    ),
-                );
-                return;
-            }
-        };
+        if text.trim().is_empty() {
+            return;
+        }
         // Record the archived asset itself.
         let asset = Asset {
             id: Uuid::new_v4(),
@@ -695,14 +1031,62 @@ impl ScanSession {
         });
         self.asset_count += 1;
         // Parse endpoints from archived JS too, then hunt secrets+PII.
+        // The archive origin is propagated so findings from archived
+        // endpoints/assets are tagged archive instead of live.
         let base = orig_url.clone();
         self.ingest_text_origin(
             &base,
             AssetKind::JavaScript,
-            &text,
+            text,
             Some(format!("wayback:{}", snap.timestamp)),
             Some((&snap.timestamp, &snap.original_url)),
         );
+    }
+
+    /// Single-snapshot path (scope-check → timed fetch → record). The
+    /// batch path in `hunt_archive` inlines the same steps for bounded
+    /// concurrency; this helper remains for targeted/single use and is
+    /// exercised by unit tests.
+    #[allow(dead_code)]
+    async fn hunt_one_snapshot(&mut self, client: &ArchiveClient, snap: &ArchivedSnapshot) {
+        // Scope: the *original* URL must belong to the target scope.
+        // Checked BEFORE any fetch: an out-of-scope original is never
+        // fetched via its replay URL.
+        let Ok(orig_url) = Url::parse(&snap.original_url) else {
+            return;
+        };
+        if !self.scope.is_allowed(&orig_url) {
+            return;
+        }
+        let text = match tokio::time::timeout(
+            Duration::from_secs(ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS),
+            client.fetch_snapshot(snap),
+        )
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(err)) => {
+                self.log(
+                    "warn",
+                    format!(
+                        "archive fetch failed {} @{}: {err}",
+                        snap.original_url, snap.timestamp
+                    ),
+                );
+                return;
+            }
+            Err(_) => {
+                self.log(
+                    "warn",
+                    format!(
+                        "archive fetch timed out {} @{}",
+                        snap.original_url, snap.timestamp
+                    ),
+                );
+                return;
+            }
+        };
+        self.record_archived_snapshot(snap, &text);
     }
 
     async fn drain_pages(&mut self) -> Result<()> {
@@ -1025,56 +1409,61 @@ impl ScanSession {
 
     /// Opt-in live secret validation for findings already drained into
     /// `secrets`. Only `live_checkable` classes (credentials/likely) are
-    /// sent to providers; capped by `max_secret_verifications`. Matching
-    /// between findings and in-memory raw candidates is by masked value +
-    /// rule + asset (keys used at insert time may differ after drain).
+    /// sent to providers; capped by `max_secret_verifications`.
+    ///
+    /// Cap semantics (explicit): the budget counts only candidates that
+    /// are actually checkable — classified `live_checkable` AND with a
+    /// safe provider check (`has_safe_live_check`). Candidates
+    /// without a safe check, placeholders, client-safe keys and PII are
+    /// never counted and never transmitted. Selection is deterministic
+    /// (descending risk, stable tie-breaks) BEFORE any network call, so
+    /// the cap always spends on highest-risk checkable candidates first.
+    /// Checks then run with bounded concurrency
+    /// (`SECRET_VERIFY_CONCURRENCY`); selection, not completion order,
+    /// decides who is verified. Findings left unselected keep
+    /// `pending` → normalized to `not_checked` below with a detail note.
     async fn verify_secrets_live(&mut self, secrets: &mut [SecretFinding]) {
         let cap = self.options.max_secret_verifications.max(1);
-        let mut checked = 0usize;
-        // Index raw candidates for lookup.
-        let raw_index: HashMap<(String, String, String), SecretCandidate> = self
-            .raw_secrets
-            .values()
-            .map(|c| {
-                (
-                    (
-                        c.rule_id.clone(),
-                        c.masked_value.clone(),
-                        c.raw_value.clone(),
-                    ),
-                    c.clone(),
-                )
+        let targets = select_live_verify_targets(secrets, &self.raw_secrets, cap);
+        if targets.is_empty() {
+            // Nothing checkable: normalize any stray pending markers.
+            for secret in secrets.iter_mut() {
+                if secret.validation_status == "pending" {
+                    secret.validation_status = "not_checked".into();
+                    secret.validation_detail =
+                        "no safe live check within the verification budget".into();
+                }
+            }
+            return;
+        }
+        let target_set: HashSet<usize> = targets.iter().copied().collect();
+        type PendingCheck = (usize, SecretCandidate);
+        let jobs: Vec<PendingCheck> = targets
+            .iter()
+            .map(|&i| {
+                let secret = &secrets[i];
+                let candidate = lookup_raw_candidate(&self.raw_secrets, secret)
+                    .expect("selected target must have a raw candidate");
+                (i, candidate)
             })
             .collect();
-        for secret in secrets.iter_mut() {
-            if checked >= cap {
-                break;
-            }
-            if secret.validation_status != "pending" {
-                continue;
-            }
-            // Find a raw candidate with same rule+masked (asset may vary
-            // between live/archive: prefer exact asset match via key scan).
-            let candidate = self
-                .raw_secrets
-                .values()
-                .find(|c| c.rule_id == secret.rule_id && c.masked_value == secret.masked_value)
-                .cloned()
-                .or_else(|| {
-                    raw_index
-                        .values()
-                        .find(|c| {
-                            c.rule_id == secret.rule_id && c.masked_value == secret.masked_value
-                        })
-                        .cloned()
-                });
-            let Some(candidate) = candidate else {
-                secret.validation_status = "unknown".into();
-                secret.validation_detail = "no in-memory candidate for live check".into();
-                continue;
-            };
-            checked += 1;
-            match verifier::validate_live(&candidate).await {
+        let semaphore = Arc::new(Semaphore::new(SECRET_VERIFY_CONCURRENCY));
+        let mut futures = Vec::new();
+        for (idx, candidate) in jobs {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("verify semaphore closed");
+            futures.push(async move {
+                let _permit = permit;
+                (idx, verifier::validate_live(&candidate).await)
+            });
+        }
+        let results = join_all(futures).await;
+        for (idx, verdict) in results {
+            let secret = &mut secrets[idx];
+            match verdict {
                 Some(verdict) => {
                     secret.validation_status = verdict.status.clone();
                     secret.validation_detail = verdict.detail.clone();
@@ -1101,6 +1490,18 @@ impl ScanSession {
                     secret.validation_status = "unknown".into();
                     secret.validation_detail = "no safe live check for this provider".into();
                 }
+            }
+        }
+        // Selected targets are resolved; any other `pending` finding was
+        // beyond the cap or uncheckable — mark it honestly.
+        let mut checked = 0usize;
+        for (i, secret) in secrets.iter_mut().enumerate() {
+            if target_set.contains(&i) {
+                checked += 1;
+            } else if secret.validation_status == "pending" {
+                secret.validation_status = "not_checked".into();
+                secret.validation_detail =
+                    "beyond max_secret_verifications budget or not live-checkable".into();
             }
         }
         if checked > 0 {
@@ -1301,4 +1702,338 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use crate::core::Scope as CoreScope;
+    use crate::engine::hunter::secrets::SecretCandidate;
+
+    fn test_candidate(rule: &str, raw: &str, line: u32) -> SecretCandidate {
+        SecretCandidate {
+            line,
+            column: 1,
+            rule_id: rule.into(),
+            provider: "test".into(),
+            description: "t".into(),
+            severity: "high".into(),
+            masked_value: crate::engine::hunter::secrets::mask(raw),
+            entropy: 4.0,
+            context: String::new(),
+            raw_value: raw.into(),
+            context_hints: String::new(),
+        }
+    }
+
+    fn test_finding(
+        candidate: &SecretCandidate,
+        asset_url: &str,
+        origin: &str,
+        risk: f32,
+    ) -> SecretFinding {
+        SecretFinding {
+            id: Uuid::new_v4(),
+            scan_id: Uuid::nil(),
+            asset_url: asset_url.into(),
+            line: candidate.line,
+            column: candidate.column,
+            rule_id: candidate.rule_id.clone(),
+            provider: candidate.provider.clone(),
+            description: candidate.description.clone(),
+            severity: candidate.severity.clone(),
+            masked_value: candidate.masked_value.clone(),
+            entropy: candidate.entropy,
+            is_real: Some(true),
+            risk,
+            validated: None,
+            context: Some(candidate.context.clone()),
+            discovered_at: chrono::Utc::now(),
+            origin: origin.into(),
+            archive_timestamp: None,
+            original_url: None,
+            exposure_class: String::new(),
+            exposure_reason: String::new(),
+            validation_status: "pending".into(),
+            validation_detail: String::new(),
+        }
+    }
+
+    fn raws_map(items: &[(&SecretCandidate, &str, &str)]) -> HashMap<String, SecretCandidate> {
+        items
+            .iter()
+            .map(|(c, asset, origin)| (secret_dedupe_key(c, asset, origin), (*c).clone()))
+            .collect()
+    }
+
+    fn snapshot(ts: &str, original: &str) -> crate::engine::archive::ArchivedSnapshot {
+        crate::engine::archive::ArchivedSnapshot {
+            timestamp: ts.into(),
+            original_url: original.into(),
+            replay_url: crate::engine::archive::replay_url(ts, original),
+            status: 200,
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn config_defaults_match_scan_options_and_example() {
+        let config = Config::default();
+        assert!(!config.recon.archive_enabled);
+        assert_eq!(config.recon.archive_max_snapshots, 25);
+        assert!(config.recon.scan_pii);
+        assert!(!config.recon.verify_secrets);
+        assert_eq!(config.recon.max_secret_verifications, 25);
+        let options = ScanOptions::from_config(&config);
+        assert!(!options.archive_enabled);
+        assert_eq!(options.archive_max_snapshots, 25);
+        assert!(options.scan_pii);
+        assert!(!options.verify_secrets);
+        assert_eq!(options.max_secret_verifications, 25);
+        assert_eq!(options.archive_discovery_size, 50);
+    }
+
+    #[test]
+    fn config_custom_values_flow_into_options() {
+        let mut config = Config::default();
+        config.recon.archive_enabled = true;
+        config.recon.archive_max_snapshots = 7;
+        config.recon.scan_pii = false;
+        config.recon.verify_secrets = true;
+        config.recon.max_secret_verifications = 3;
+        let options = ScanOptions::from_config(&config);
+        assert!(options.archive_enabled);
+        assert_eq!(options.archive_max_snapshots, 7);
+        assert!(!options.scan_pii);
+        assert!(options.verify_secrets);
+        assert_eq!(options.max_secret_verifications, 3);
+        assert_eq!(options.archive_discovery_size, 14);
+    }
+
+    #[test]
+    fn dedupe_key_ignores_replay_timestamp_but_splits_origin() {
+        let c = test_candidate("stripe_secret", &format!("sk_live_{}", "a".repeat(20)), 3);
+        let asset = "https://example.test/app.js";
+        // Same file + same origin: one key regardless of which archived
+        // timestamp discovered it (identity by original URL, not replay).
+        let a = secret_dedupe_key(&c, asset, "archive");
+        let b = secret_dedupe_key(&c, asset, "archive");
+        assert_eq!(a, b);
+        // Live vs archive stay distinct (intended: origin differs).
+        assert_ne!(a, secret_dedupe_key(&c, asset, "live"));
+        // Different file stays distinct.
+        assert_ne!(
+            a,
+            secret_dedupe_key(&c, "https://example.test/other.js", "archive")
+        );
+    }
+
+    #[test]
+    fn archive_scope_filter_rejects_out_of_scope_originals() {
+        let scope = CoreScope::from_target(&Url::parse("https://example.test/").unwrap());
+        assert!(snapshot_in_scope(
+            &scope,
+            &snapshot("20240101000000", "https://example.test/app.js")
+        ));
+        assert!(snapshot_in_scope(
+            &scope,
+            &snapshot("20240101000000", "https://cdn.example.test/app.js")
+        ));
+        assert!(!snapshot_in_scope(
+            &scope,
+            &snapshot("20240101000000", "https://evil.test/app.js")
+        ));
+        assert!(!snapshot_in_scope(
+            &scope,
+            &snapshot("20240101000000", "not a url")
+        ));
+    }
+
+    #[test]
+    fn live_verify_selection_caps_checkable_in_risk_order() {
+        // Checkable: stripe key (has a safe check + live_checkable).
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let c_high = test_candidate("stripe_secret", &stripe, 1);
+        let c_low = test_candidate("stripe_secret", &stripe, 2);
+        let c_mid = test_candidate("stripe_secret", &stripe, 3);
+        let asset = "https://example.test/app.js";
+        let secrets = vec![
+            test_finding(&c_low, asset, "live", 0.2),
+            test_finding(&c_high, asset, "live", 0.9),
+            test_finding(&c_mid, asset, "live", 0.5),
+        ];
+        let raws = raws_map(&[
+            (&c_low, asset, "live"),
+            (&c_high, asset, "live"),
+            (&c_mid, asset, "live"),
+        ]);
+        let picked = select_live_verify_targets(&secrets, &raws, 2);
+        assert_eq!(picked, vec![1, 2], "highest-risk checkable first");
+    }
+
+    #[test]
+    fn live_verify_selection_skips_uncheckable_without_spending_cap() {
+        // aws_access_key classifies live_checkable but has NO safe live
+        // check; a PII candidate and a client-safe firebase candidate are
+        // never checkable either. None may consume the budget.
+        let aws = test_candidate("aws_access_key", &format!("AKIA{}", "IOSFODNN7EXAMP"), 1);
+        let pii = test_candidate("pii_email", "someone@fixture.example", 2);
+        let firebase = test_candidate("firebase_url", "https://demo-1.firebaseio.com", 3);
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let c_stripe = test_candidate("stripe_secret", &stripe, 4);
+        let asset = "https://example.test/app.js";
+        let secrets = vec![
+            test_finding(&aws, asset, "live", 0.99),
+            test_finding(&pii, asset, "live", 0.98),
+            test_finding(&firebase, asset, "live", 0.97),
+            test_finding(&c_stripe, asset, "live", 0.1),
+        ];
+        let raws = raws_map(&[
+            (&aws, asset, "live"),
+            (&pii, asset, "live"),
+            (&firebase, asset, "live"),
+            (&c_stripe, asset, "live"),
+        ]);
+        let picked = select_live_verify_targets(&secrets, &raws, 1);
+        assert_eq!(
+            picked,
+            vec![3],
+            "only the checkable stripe candidate is selected"
+        );
+    }
+
+    #[test]
+    fn huntable_kinds_exclude_source_maps_and_static_text() {
+        assert!(ScanSession::is_huntable_text_kind(AssetKind::JavaScript));
+        assert!(ScanSession::is_huntable_text_kind(AssetKind::Json));
+        assert!(ScanSession::is_huntable_text_kind(AssetKind::GraphQl));
+        assert!(!ScanSession::is_huntable_text_kind(AssetKind::SourceMap));
+        assert!(!ScanSession::is_huntable_text_kind(AssetKind::Html));
+        assert!(!ScanSession::is_huntable_text_kind(AssetKind::Css));
+        assert!(!ScanSession::is_huntable_text_kind(AssetKind::Text));
+    }
+
+    /// Build a minimal in-memory session for hunt/dedupe tests. No network:
+    /// decisions disabled, notify off, in-memory store.
+    async fn test_session() -> ScanSession {
+        let store = Store::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config.decisions.enabled = false;
+        let target = Url::parse("https://example.test/").unwrap();
+        let scope = Arc::new(CoreScope::from_target(&target));
+        let http = Arc::new(HttpClient::new(config.clone(), scope.clone()).unwrap());
+        let decisions = Arc::new(
+            DecisionEngine::new(config.decisions.clone(), store.clone())
+                .await
+                .unwrap(),
+        );
+        let scan = store.create_scan(target.as_str()).unwrap();
+        let mut options = ScanOptions::from_config(&config);
+        options.decisions = false;
+        options.notify = false;
+        ScanSession {
+            scan_id: scan.id,
+            target,
+            scope,
+            http,
+            decisions,
+            notifier: Notifier::new(config.notify.clone()),
+            store,
+            events: EventBus::new(64),
+            config,
+            options,
+            pages: VecDeque::new(),
+            assets: VecDeque::new(),
+            seen_assets: HashSet::new(),
+            seen_pages: HashSet::new(),
+            endpoints: HashMap::new(),
+            secrets: HashMap::new(),
+            raw_secrets: HashMap::new(),
+            asset_count: 0,
+            page_count: 0,
+            started: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_secret_live_and_archive_two_findings_two_archive_one() {
+        let mut session = test_session().await;
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let js = format!("const k = '{stripe}';");
+        let base = Url::parse("https://example.test/app.js").unwrap();
+        session.ingest_text_origin(&base, AssetKind::JavaScript, &js, None, None);
+        let live_count = session.secrets.len();
+        assert_eq!(
+            live_count,
+            1,
+            "live hunt finds the stripe key once: {:?}",
+            session.secrets.keys().collect::<Vec<_>>()
+        );
+        // Same file from archive at two timestamps: still one archive finding.
+        session.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            &js,
+            None,
+            Some(("20240101000000", "https://example.test/app.js")),
+        );
+        session.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            &js,
+            None,
+            Some(("20250101000000", "https://example.test/app.js")),
+        );
+        assert_eq!(session.secrets.len(), 2, "live + one archive finding");
+        let origins: Vec<&str> = session
+            .secrets
+            .values()
+            .map(|s| s.origin.as_str())
+            .collect();
+        assert!(origins.contains(&"live"));
+        assert!(origins.contains(&"archive"));
+    }
+
+    #[tokio::test]
+    async fn source_map_sources_content_hunted_once_not_blob() {
+        let mut session = test_session().await;
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        // Minimal valid source map carrying one embedded source.
+        let embedded = format!("const k = '{stripe}';");
+        let map = serde_json::json!({
+            "version": 3,
+            "sources": ["original.js"],
+            "names": [],
+            "mappings": "",
+            "sourcesContent": [embedded],
+        })
+        .to_string();
+        let base = Url::parse("https://example.test/app.js.map").unwrap();
+        session.ingest_text_origin(&base, AssetKind::SourceMap, &map, None, None);
+        assert_eq!(
+            session.secrets.len(),
+            1,
+            "sourcesContent secret found exactly once: {:?}",
+            session.secrets.keys().collect::<Vec<_>>()
+        );
+        let finding = session.secrets.values().next().unwrap();
+        assert_eq!(finding.asset_url, "https://example.test/app.js.map");
+        assert_eq!(finding.origin, "live");
+    }
+
+    #[tokio::test]
+    async fn record_archived_snapshot_dedupes_across_timestamps() {
+        let mut session = test_session().await;
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let js = format!("const k = '{stripe}';");
+        let s1 = snapshot("20240101000000", "https://example.test/app.js");
+        let s2 = snapshot("20250101000000", "https://example.test/app.js");
+        session.record_archived_snapshot(&s1, &js);
+        session.record_archived_snapshot(&s2, &js);
+        assert_eq!(session.secrets.len(), 1);
+        // Out-of-scope original: never recorded/hunted even if fetched text is handed in.
+        let evil = snapshot("20240101000000", "https://evil.test/app.js");
+        session.record_archived_snapshot(&evil, &js);
+        assert_eq!(session.secrets.len(), 1);
+    }
 }

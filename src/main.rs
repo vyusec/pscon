@@ -244,14 +244,23 @@ async fn main() -> Result<()> {
             options.unsafe_verify = unsafe_verify;
             options.decisions = !no_decisions;
             options.notify = !no_notify;
+            // --archive / --archive-max ENABLE archive hunting for this
+            // scan only. The config's archive_max_snapshots is never
+            // overwritten unless --archive-max is explicitly given, so a
+            // config-disabled cap (e.g. a custom small budget) survives.
             if archive {
                 options.archive_enabled = true;
             }
             if let Some(value) = archive_max {
                 options.archive_max_snapshots = value;
                 options.archive_enabled = true;
+                options.archive_discovery_size = value.saturating_mul(2).max(value).max(1);
             }
-            options.scan_pii = !no_pii;
+            // --no-pii is an explicit opt-out; without it the config
+            // default (scan_pii) is honored rather than forced on.
+            if no_pii {
+                options.scan_pii = false;
+            }
             if verify_secrets {
                 options.verify_secrets = true;
             }

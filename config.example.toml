@@ -25,6 +25,9 @@ scan_pii = true
 # identity endpoints (GitHub/Stripe/Slack/OpenAI/SendGrid/Discord).
 # Client-safe keys (Firebase, Maps, anon JWTs…) and PII are never sent.
 verify_secrets = false
+# Max live secret verifications per scan (checkable candidates only;
+# only takes effect when verify_secrets is on).
+max_secret_verifications = 25
 # Opt-in: also hunt historical JS for this target on web.archive.org.
 archive_enabled = false
 archive_max_snapshots = 25

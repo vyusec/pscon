@@ -526,3 +526,61 @@ fn refined_form_uses_field_boxes_and_resize_prompt_is_clear() {
     assert!(tiny.contains("Resize terminal"), "{tiny}");
     assert!(tiny.contains("60 × 18"), "{tiny}");
 }
+#[test]
+fn form_toggles_round_trip_through_apply_and_reopen() {
+    let mut a = app();
+    // Distinct pattern so order mistakes are caught.
+    a.scan_options.verify = true;
+    a.scan_options.decisions = false;
+    a.scan_options.notify = true;
+    a.scan_options.archive_enabled = false;
+    a.scan_options.scan_pii = true;
+    a.scan_options.verify_secrets = false;
+    a.open_form(Some("https://example.test/".into()));
+    let Modal::Form(form) = &a.modal else {
+        panic!()
+    };
+    assert_eq!(form.toggles, [true, false, true, false, true, false]);
+    // Flip every toggle, apply, reopen: toggles must reflect the new state.
+    let next = [false, true, false, true, false, true];
+    let mut scratch = a.scan_options.clone();
+    form.apply_toggles(&mut scratch);
+    // (form.toggles still holds the first pattern here)
+    assert_eq!(
+        (
+            scratch.verify,
+            scratch.decisions,
+            scratch.notify,
+            scratch.archive_enabled,
+            scratch.scan_pii,
+            scratch.verify_secrets
+        ),
+        (true, false, true, false, true, false)
+    );
+    let Modal::Form(form) = &mut a.modal else {
+        panic!()
+    };
+    form.toggles = next;
+    form.apply_toggles(&mut a.scan_options);
+    a.open_form(Some("https://example.test/".into()));
+    let Modal::Form(form) = &a.modal else {
+        panic!()
+    };
+    assert_eq!(form.toggles, next);
+}
+#[test]
+fn snapshot_scan_uses_config_defaults_not_form_toggles() {
+    let mut a = app();
+    // Operator enables the sensitive toggles in the manual form state.
+    a.scan_options.archive_enabled = true;
+    a.scan_options.verify_secrets = true;
+    a.config.recon.archive_enabled = false;
+    a.config.recon.verify_secrets = false;
+    let snapshot_options = crate::engine::ScanOptions::from_config(&a.config);
+    assert!(!snapshot_options.archive_enabled);
+    assert!(!snapshot_options.verify_secrets);
+    assert!(snapshot_options.scan_pii);
+    // And the config defaults themselves are the documented ones.
+    assert_eq!(a.config.recon.archive_max_snapshots, 25);
+    assert_eq!(a.config.recon.max_secret_verifications, 25);
+}
