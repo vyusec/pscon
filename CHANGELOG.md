@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Multi-source historical hunting: opt-in Arquivo.pt (`--arquivo`) and
+  Common Crawl (`--commoncrawl`) providers join the existing Wayback
+  (`--archive`) source behind a shared `--archive-max` cap, with
+  per-source origin labels (`archive` / `arquivo` / `commoncrawl`) on
+  findings.
+
 ## 0.1.2 (2026-12-11)
 
 ## What's Changed

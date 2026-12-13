@@ -38,16 +38,34 @@ Every JavaScript/JSON/GraphQL asset — live or archived — is hunted for:
   IBANs (mod-97), private/internal IPs. Noise domains and invalid shapes
   are filtered; all values are stored masked only.
 
-### Archive.org (Wayback) history
+### Historical sources
 
-With `--archive` (or `recon.archive_enabled = true`), pscon queries the
-Wayback CDX API for `.js` captures of the target host, fetches the newest
-snapshot per unique file (digest-deduped), parses it, and hunts it with
-the same engines. Findings carry `origin="archive"`, the Wayback
-timestamp, and the original URL. The original URL must still be in scope;
-only `web.archive.org` itself is contacted outside the target scope.
-Caps: `--archive-max <n>` (default 25), `--archive-from-year` /
-`--archive-to-year` via config.
+Historical hunting is opt-in per provider and off by default. Each enabled
+provider is queried for `.js` captures of the target host; fetched snapshots
+are parsed and hunted with the same engines as live assets. Findings carry a
+per-source `origin` label (`archive`, `arquivo`, or `commoncrawl`), the
+capture timestamp, and the original URL. The original URL must still be in
+scope; only the pinned provider hosts below are contacted outside the target
+scope. Caps: `--archive-max <n>` (default 25) is a **single shared cap**
+across all enabled historical sources, plus `--archive-from-year` /
+`--archive-to-year` via config. A provider that is unreachable or returns an
+error degrades gracefully: pscon logs a warning and continues with the
+remaining sources. Providers receive only the pscon user-agent and target
+host queries — no credentials, cookies, or scan data are sent to them.
+
+- **Wayback / archive.org** (`--archive` or `recon.archive_enabled = true`):
+  queries the Wayback CDX API on `web.archive.org` for `.js` captures,
+  fetches the newest snapshot per unique file (digest-deduped). Only
+  `web.archive.org` itself is contacted outside the target scope.
+- **Arquivo.pt** (`--arquivo` or `recon.arquivo_enabled = true`): queries the
+  Arquivo.pt text-search API and replays captures via the `id_` replay form
+  on the pinned Arquivo.pt host, so the archived bytes are served without
+  live-script rewriting.
+- **Common Crawl** (`--commoncrawl` or `recon.commoncrawl_enabled = true`):
+  queries the Common Crawl index for the target host, then fetches the
+  matching WARC record(s) from the crawl data host with an HTTP range
+  request and decompresses the record locally. Only the pinned index and
+  data hosts are contacted.
 
 ### Smart verification
 
@@ -74,6 +92,11 @@ never stored; stored context is redacted.
 ```bash
 pscon scan https://example.com --archive --verify-secrets --no-decisions
 ```
+
+Smart verification applies identically to findings from live assets and from
+every historical source (`archive`, `arquivo`, `commoncrawl`): classification
+is origin-agnostic, and only `live_credential`/`likely_credential` findings
+are ever sent to a provider identity endpoint.
 
 - Secret values are masked in storage, reports, and cloud decision requests.
 - Raw secret values are not stored by default.

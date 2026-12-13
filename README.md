@@ -18,12 +18,15 @@ and CI.
 - OXC-based JavaScript AST extraction, HTML/CSS/JSON/XML/GraphQL parsing.
 - Source-map recovery, including `sourcesContent` parsing.
 - Secret + PII hunting (emails, phones, Luhn cards, SSNs, IBANs, private IPs)
-  in live **and** archived (opt-in Wayback/archive.org) JavaScript, with a
+  in live **and** archived (opt-in Wayback/archive.org, Arquivo.pt, and
+  Common Crawl) JavaScript, with a
   smart verifier that separates browser-public client keys from real
   credentials and optionally validates them live (read-only).
 - URL normalization, deduplication, and path-template clustering.
 - Passive secret detection with masked storage and reports.
-- Opt-in archive.org history: hunt older JS snapshots served for the target.
+- Opt-in historical sources: hunt older JS snapshots served for the target
+  via Wayback (`--archive`), Arquivo.pt (`--arquivo`), and/or Common Crawl
+  (`--commoncrawl`), sharing one `--archive-max` cap.
 - Safe endpoint verification (`GET`/`HEAD`/`OPTIONS` by default).
 - Laya → Jev → GPT-6 Luna decision cascade with heuristics fallback.
 - Interactive recon console with ASCII welcome screen, scan setup, recent scans,
@@ -196,6 +199,11 @@ Archive + PII + live-verification flags:
 ```bash
 # Hunt historical JS on web.archive.org too (opt-in, capped):
 pscon scan https://example.com --archive --archive-max 10 --no-decisions
+
+# Also query Arquivo.pt and Common Crawl. All enabled historical sources
+# share the single --archive-max cap; findings carry a per-source origin
+# label (archive / arquivo / commoncrawl):
+pscon scan https://example.com --arquivo --commoncrawl --archive-max 10 --no-decisions
 
 # Also validate classified credentials live (read-only provider checks;
 # client-safe keys and PII are never sent):
