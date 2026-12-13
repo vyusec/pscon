@@ -522,6 +522,16 @@ impl HistoricalSource for CommonCrawlClient {
             );
         }
 
+        // Defense in depth: drop rows whose capture year falls outside
+        // the requested range even if their collection overlapped it
+        // (mixed/poisoned index pages must not leak out-of-window rows).
+        all_rows.retain(|row| {
+            row.timestamp
+                .get(..4)
+                .and_then(|y| y.parse::<u32>().ok())
+                .is_some_and(|year| (from_year..=to_year).contains(&year))
+        });
+
         let (snaps, locators) = select_snapshots(&all_rows, &host, max_snapshots);
         {
             let mut map = self
