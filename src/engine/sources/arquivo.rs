@@ -46,7 +46,6 @@ use crate::engine::archive::{
 use super::{HistoricalSource, SourceSnapshot};
 
 pub const ARQUIVO_HOST: &str = "arquivo.pt";
-const CDX_ENDPOINT: &str = "https://arquivo.pt/wayback/cdx";
 /// Rows requested per CDX query. A full page means the result may be
 /// truncated server-side, so completeness is only claimed below it
 /// (mirrors the Wayback `CDX_LIMIT` policy).
@@ -85,6 +84,10 @@ enum CdxShape {
 pub struct ArquivoClient {
     client: reqwest::Client,
     max_body_bytes: usize,
+    /// API base (`https://arquivo.pt` in production). Tests point this
+    /// at a local stub via [`ArquivoClient::with_base_url`]; host
+    /// pinning always derives from it, never from response data.
+    base: Url,
 }
 
 impl ArquivoClient {
@@ -104,13 +107,49 @@ impl ArquivoClient {
         Ok(Self {
             client,
             max_body_bytes,
+            base: Url::parse("https://arquivo.pt").expect("static arquivo base must parse"),
         })
+    }
+
+    /// Build a client against a custom base URL (tests/stubs). The base
+    /// must be http(s) with a host; pinning follows the base's
+    /// scheme/host/port exactly.
+    pub fn with_base_url(
+        user_agent: &str,
+        timeout_secs: u64,
+        max_body_bytes: usize,
+        base: Url,
+    ) -> Result<Self> {
+        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+            bail!("invalid arquivo base URL: {base}");
+        }
+        let mut client = Self::new(user_agent, timeout_secs, max_body_bytes)?;
+        client.base = base;
+        Ok(client)
+    }
+
+    /// True only for URLs on this client's configured base (scheme,
+    /// host, and port must match the base exactly).
+    fn allowed(&self, url: &Url) -> bool {
+        url.scheme() == self.base.scheme()
+            && url.port() == self.base.port()
+            && url.host_str().is_some_and(|h| {
+                normalize_host(h) == normalize_host(self.base.host_str().unwrap_or_default())
+            })
+    }
+
+    fn build_cdx_url_at(&self, base: &str, shape: CdxShape, from: &str, to: &str) -> Url {
+        build_cdx_url_at_base(&self.base, base, shape, from, to)
+    }
+
+    fn replay_at(&self, timestamp: &str, original: &str) -> String {
+        replay_at_base(&self.base, timestamp, original)
     }
 
     /// Fetch `url`, following redirects manually. The initial URL and
     /// every redirect target must be HTTPS URLs on `arquivo.pt`.
     async fn get_final(&self, url: &Url, timeout: Option<Duration>) -> Result<(Url, CappedBody)> {
-        if !is_arquivo_url(url) {
+        if !self.allowed(url) {
             bail!("refusing non-arquivo URL: {url}");
         }
         let mut current = url.clone();
@@ -140,7 +179,7 @@ impl ArquivoClient {
             let next = current
                 .join(location)
                 .with_context(|| format!("resolving arquivo redirect {location}"))?;
-            if !is_arquivo_url(&next) {
+            if !self.allowed(&next) {
                 bail!("refusing redirect off arquivo host: {next}");
             }
             debug!(from = %current, to = %next, "arquivo redirect");
@@ -220,9 +259,9 @@ impl ArquivoClient {
                 snap.source
             );
         }
-        let url = Url::parse(&replay_url(&snap.timestamp, &snap.original_url))
+        let url = Url::parse(&self.replay_at(&snap.timestamp, &snap.original_url))
             .context("invalid arquivo replay url")?;
-        if !is_arquivo_url(&url) {
+        if !self.allowed(&url) {
             bail!("refusing non-arquivo replay URL for {}", snap.original_url);
         }
         let mut last_reason = String::new();
@@ -235,7 +274,7 @@ impl ArquivoClient {
                     self.max_body_bytes
                 );
             }
-            if !is_arquivo_url(&final_url) {
+            if !self.allowed(&final_url) {
                 bail!(
                     "replay for {} redirected off arquivo.pt: {final_url}",
                     snap.original_url
@@ -311,7 +350,7 @@ impl HistoricalSource for ArquivoClient {
         let mut incomplete = 0usize;
         let mut failed = 0usize;
         for shape in [CdxShape::Mime, CdxShape::Extension] {
-            let url = build_cdx_url(&base, shape, &from, &to);
+            let url = self.build_cdx_url_at(&base, shape, &from, &to);
             match self.fetch_cdx(&url, &host).await {
                 Ok((rows, complete)) => {
                     debug!(host, shape = ?shape, rows = rows.len(), complete, "arquivo CDX");
@@ -361,9 +400,18 @@ fn window_bounds(from_year: u32, to_year: u32) -> (String, String) {
     )
 }
 
-/// Build one Arquivo CDX search URL for `base` (www-stripped host).
+/// Build one Arquivo CDX search URL for `base` (www-stripped host)
+/// against the production endpoint.
 fn build_cdx_url(base: &str, shape: CdxShape, from: &str, to: &str) -> Url {
-    let mut url = Url::parse(CDX_ENDPOINT).expect("static CDX endpoint must parse");
+    let prod = Url::parse("https://arquivo.pt").expect("static arquivo base must parse");
+    build_cdx_url_at_base(&prod, base, shape, from, to)
+}
+
+/// Build one Arquivo CDX search URL against an explicit API base.
+fn build_cdx_url_at_base(api_base: &Url, base: &str, shape: CdxShape, from: &str, to: &str) -> Url {
+    let mut url = api_base
+        .join("/wayback/cdx")
+        .expect("static CDX path must join");
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("url", &format!("{base}/*"));
@@ -386,8 +434,17 @@ fn build_cdx_url(base: &str, shape: CdxShape, from: &str, to: &str) -> Url {
 /// fragment dropped), so credentials in CDX rows never reach the
 /// replay URL either.
 pub fn replay_url(timestamp: &str, original: &str) -> String {
+    let prod = Url::parse("https://arquivo.pt").expect("static arquivo base must parse");
+    replay_at_base(&prod, timestamp, original)
+}
+
+/// Replay URL against an explicit API base.
+fn replay_at_base(api_base: &Url, timestamp: &str, original: &str) -> String {
     let original = canonicalize_original(original).unwrap_or_else(|| original.to_string());
-    format!("https://arquivo.pt/wayback/{timestamp}id_/{original}")
+    format!(
+        "{}/wayback/{timestamp}id_/{original}",
+        api_base.as_str().trim_end_matches('/')
+    )
 }
 
 /// True only for HTTPS URLs whose host is exactly `arquivo.pt`

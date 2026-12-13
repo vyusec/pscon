@@ -30,7 +30,7 @@ use crate::engine::report;
 use crate::engine::sources::{HistoricalSource, SourceSnapshot, enabled_sources_from_config};
 use crate::engine::verifier;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScanOptions {
     pub crawl_depth: usize,
     pub max_pages: usize,
@@ -60,6 +60,10 @@ pub struct ScanOptions {
     /// hunted* per scan, across ALL enabled sources. Failed fetches do
     /// NOT consume this budget; see `ScanSession::hunt_historical`.
     pub archive_max_snapshots: usize,
+    /// Test/integration seam: explicit historical-source list overriding
+    /// the config-derived `enabled_sources` dispatch. `None` in
+    /// production (sources are built from the `*_enabled` flags).
+    pub historical_sources_override: Option<Vec<Arc<dyn HistoricalSource>>>,
     /// Also hunt PII in live + historical JS.
     pub scan_pii: bool,
     /// Opt-in live provider verification of classified credentials.
@@ -70,6 +74,41 @@ pub struct ScanOptions {
     /// never consume the budget. Candidates are spent on in descending
     /// risk order (the list is risk-sorted before verification).
     pub max_secret_verifications: usize,
+}
+
+impl std::fmt::Debug for ScanOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `historical_sources_override` holds trait objects (not Debug);
+        // render their names instead.
+        let override_names: Option<Vec<&'static str>> = self
+            .historical_sources_override
+            .as_ref()
+            .map(|list| list.iter().map(|s| s.name()).collect());
+        f.debug_struct("ScanOptions")
+            .field("crawl_depth", &self.crawl_depth)
+            .field("max_pages", &self.max_pages)
+            .field("max_assets", &self.max_assets)
+            .field("max_model_endpoints", &self.max_model_endpoints)
+            .field("max_model_secrets", &self.max_model_secrets)
+            .field("max_verify", &self.max_verify)
+            .field("verify", &self.verify)
+            .field("unsafe_verify", &self.unsafe_verify)
+            .field("decisions", &self.decisions)
+            .field("notify", &self.notify)
+            .field("scope_file", &self.scope_file)
+            .field("headers", &self.headers)
+            .field("cookie", &self.cookie)
+            .field("archive_enabled", &self.archive_enabled)
+            .field("arquivo_enabled", &self.arquivo_enabled)
+            .field("commoncrawl_enabled", &self.commoncrawl_enabled)
+            .field("archive_discovery_size", &self.archive_discovery_size)
+            .field("archive_max_snapshots", &self.archive_max_snapshots)
+            .field("historical_sources_override", &override_names)
+            .field("scan_pii", &self.scan_pii)
+            .field("verify_secrets", &self.verify_secrets)
+            .field("max_secret_verifications", &self.max_secret_verifications)
+            .finish()
+    }
 }
 
 impl ScanOptions {
@@ -100,6 +139,7 @@ impl ScanOptions {
                 .max(config.recon.archive_max_snapshots)
                 .max(1),
             archive_max_snapshots: config.recon.archive_max_snapshots,
+            historical_sources_override: None,
             scan_pii: config.recon.scan_pii,
             verify_secrets: config.recon.verify_secrets,
             max_secret_verifications: config.recon.max_secret_verifications,
@@ -889,7 +929,10 @@ impl ScanSession {
     /// `archive_discovery_size` attempts per source), so permanently
     /// failing sources cannot loop.
     async fn hunt_historical(&mut self) {
-        let sources = enabled_sources_from_config(&self.options, &self.config);
+        let sources = match &self.options.historical_sources_override {
+            Some(list) => list.clone(),
+            None => enabled_sources_from_config(&self.options, &self.config),
+        };
         if sources.is_empty() {
             return;
         }

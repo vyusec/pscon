@@ -83,7 +83,6 @@ const EARLY_STOP_ROWS: usize = 3000;
 /// unset (0).
 const DEFAULT_FROM_YEAR: u32 = 1996;
 /// Collections endpoint (`collinfo.json`).
-const COLLINFO_URL: &str = "https://index.commoncrawl.org/collinfo.json";
 
 /// One collection from `collinfo.json` (newest first). Only the
 /// fields discovery needs are kept.
@@ -147,6 +146,10 @@ struct CappedBody {
 pub struct CommonCrawlClient {
     client: reqwest::Client,
     max_body_bytes: usize,
+    /// Index API base (`https://index.commoncrawl.org` in production).
+    index_base: Url,
+    /// Data host base (`https://data.commoncrawl.org` in production).
+    data_base: Url,
     /// Collection list, fetched lazily once per client instance.
     collections: Mutex<Option<Vec<Collection>>>,
     /// Snapshot key (`"{timestamp}|{original_url}"`) → ranged-fetch
@@ -175,9 +178,55 @@ impl CommonCrawlClient {
         Ok(Self {
             client,
             max_body_bytes,
+            index_base: Url::parse("https://index.commoncrawl.org")
+                .expect("static CC index base must parse"),
+            data_base: Url::parse("https://data.commoncrawl.org")
+                .expect("static CC data base must parse"),
             collections: Mutex::new(None),
             locators: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Build a client against custom index/data bases (tests/stubs).
+    /// Pinning follows the bases' scheme/host/port exactly.
+    pub fn with_base_urls(
+        user_agent: &str,
+        timeout_secs: u64,
+        max_body_bytes: usize,
+        index_base: Url,
+        data_base: Url,
+    ) -> Result<Self> {
+        for (label, base) in [("index", &index_base), ("data", &data_base)] {
+            if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+                bail!("invalid Common Crawl {label} base URL: {base}");
+            }
+        }
+        let mut client = Self::new(user_agent, timeout_secs, max_body_bytes)?;
+        client.index_base = index_base;
+        client.data_base = data_base;
+        Ok(client)
+    }
+
+    /// True only for URLs on this client's index or data base (scheme,
+    /// host, and port must match one of the bases exactly).
+    fn allowed(&self, url: &Url) -> bool {
+        [self.index_base.clone(), self.data_base.clone()]
+            .iter()
+            .any(|base| {
+                url.scheme() == base.scheme()
+                    && url.port() == base.port()
+                    && url.host_str().is_some_and(|h| {
+                        normalize_host(h) == normalize_host(base.host_str().unwrap_or_default())
+                    })
+            })
+    }
+
+    fn build_index_url_at(&self, collection_id: &str, base: &str, shape: IndexShape) -> Url {
+        build_index_url_at_base(&self.index_base, collection_id, base, shape)
+    }
+
+    fn data_url_at(&self, filename: &str) -> Result<Url> {
+        data_url_at_base(&self.data_base, filename)
     }
 
     /// Fetch `url`, following up to `MAX_REDIRECTS` redirects
@@ -192,7 +241,7 @@ impl CommonCrawlClient {
         timeout: Option<Duration>,
         extra_headers: &[(reqwest::header::HeaderName, HeaderValue)],
     ) -> Result<(Url, CappedBody)> {
-        if !is_cc_url(url) {
+        if !self.allowed(url) {
             bail!("refusing non-Common-Crawl URL: {url}");
         }
         let mut current = url.clone();
@@ -227,7 +276,7 @@ impl CommonCrawlClient {
             let next = current
                 .join(location)
                 .with_context(|| format!("resolving Common Crawl redirect {location}"))?;
-            if !is_cc_url(&next) {
+            if !self.allowed(&next) {
                 bail!("refusing redirect off Common Crawl hosts: {next}");
             }
             debug!(from = %current, to = %next, "commoncrawl redirect");
@@ -284,7 +333,10 @@ impl CommonCrawlClient {
                 return Ok(c.clone());
             }
         }
-        let url = Url::parse(COLLINFO_URL).expect("static collinfo endpoint must parse");
+        let url = self
+            .index_base
+            .join("/collinfo.json")
+            .expect("static collinfo path must join");
         let (_, capped) = self
             .fetch_index(&url, "collinfo")
             .await
@@ -346,7 +398,7 @@ impl CommonCrawlClient {
         base: &str,
         shape: IndexShape,
     ) -> Result<(Vec<IndexRow>, bool)> {
-        let url = build_index_url(id, base, shape);
+        let url = self.build_index_url_at(id, base, shape);
         let (rows, capped) = self
             .fetch_index(&url, &format!("collection {id}"))
             .await
@@ -503,12 +555,12 @@ impl HistoricalSource for CommonCrawlClient {
             .checked_add(length)
             .and_then(|e| e.checked_sub(1))
             .context("WARC byte range overflow")?;
-        let url = data_url(&filename)?;
+        let url = self.data_url_at(&filename)?;
         let range_value = HeaderValue::from_str(&format!("bytes={offset}-{end}"))
             .context("building Range header")?;
         let headers = [(RANGE, range_value)];
         let (final_url, capped) = self.get_final(&url, None, &headers).await?;
-        if !is_cc_url(&final_url) {
+        if !self.allowed(&final_url) {
             bail!(
                 "WARC fetch for {} redirected off Common Crawl hosts: {final_url}",
                 snap.original_url
@@ -673,8 +725,20 @@ fn classify_index(status: u16, body: &[u8]) -> IndexOutcome {
 /// still percent-encoded into the path segment so a poisoned list
 /// entry cannot walk the URL off the index host.
 fn build_index_url(collection_id: &str, base: &str, shape: IndexShape) -> Url {
+    let prod =
+        Url::parse("https://index.commoncrawl.org").expect("static CC index base must parse");
+    build_index_url_at_base(&prod, collection_id, base, shape)
+}
+
+fn build_index_url_at_base(
+    index_base: &Url,
+    collection_id: &str,
+    base: &str,
+    shape: IndexShape,
+) -> Url {
     let segment = urlencoding_segment(collection_id);
-    let mut url = Url::parse(&format!("https://{INDEX_HOST}/{segment}-index"))
+    let mut url = index_base
+        .join(&format!("/{segment}-index"))
         .expect("index endpoint must parse");
     {
         let mut q = url.query_pairs_mut();
@@ -962,8 +1026,17 @@ fn validate_filename(filename: &str) -> Result<String> {
 /// Each path segment is percent-encoded so no segment can reshape
 /// the URL.
 fn data_url(filename: &str) -> Result<Url> {
+    let prod = Url::parse("https://data.commoncrawl.org").expect("static CC data base must parse");
+    data_url_at_base(&prod, filename)
+}
+
+fn data_url_at_base(data_base: &Url, filename: &str) -> Result<Url> {
     let encoded: Vec<String> = filename.split('/').map(urlencoding_segment).collect();
-    let raw = format!("https://{DATA_HOST}/{}", encoded.join("/"));
+    let raw = format!(
+        "{}/{}",
+        data_base.as_str().trim_end_matches('/'),
+        encoded.join("/")
+    );
     Url::parse(&raw).with_context(|| format!("building data URL for {filename}"))
 }
 
