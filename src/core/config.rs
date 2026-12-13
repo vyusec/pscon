@@ -73,6 +73,9 @@ pub struct ReconConfig {
     /// are classified offline by default and never sent anywhere unless
     /// the user explicitly enables this for their authorized assessment.
     pub verify_secrets: bool,
+    /// Cap on live secret verifications per scan (checkable candidates
+    /// only; see `ScanOptions::max_secret_verifications`).
+    pub max_secret_verifications: usize,
     pub verify: bool,
     pub safe_methods: Vec<String>,
     pub rate_limit_per_host_ms: u64,
@@ -99,6 +102,7 @@ impl Default for ReconConfig {
             scan_secrets: true,
             scan_pii: true,
             verify_secrets: false,
+            max_secret_verifications: 25,
             verify: true,
             safe_methods: vec!["GET".into(), "HEAD".into(), "OPTIONS".into()],
             rate_limit_per_host_ms: 120,

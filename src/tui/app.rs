@@ -134,6 +134,20 @@ impl Form {
             errors: Default::default(),
         }
     }
+    /// Apply this form's toggles onto `options`. Order is
+    /// `[verify, decisions, notify, archive, scan_pii, verify_secrets]`
+    /// — the same order `Form::new` reads them — so reopening the form
+    /// after a submit shows exactly what the last scan used.
+    pub fn apply_toggles(&self, options: &mut ScanOptions) {
+        [
+            options.verify,
+            options.decisions,
+            options.notify,
+            options.archive_enabled,
+            options.scan_pii,
+            options.verify_secrets,
+        ] = self.toggles;
+    }
     pub fn validate(&mut self) -> bool {
         self.errors = Default::default();
         match Url::parse(self.fields[0].text.trim()) {
@@ -774,14 +788,7 @@ impl App {
                             self.scan_options.crawl_depth = form.fields[1].text.parse().unwrap();
                             self.scan_options.max_pages = form.fields[2].text.parse().unwrap();
                             self.scan_options.max_assets = form.fields[3].text.parse().unwrap();
-                            [
-                                self.scan_options.verify,
-                                self.scan_options.decisions,
-                                self.scan_options.notify,
-                                self.scan_options.archive_enabled,
-                                self.scan_options.scan_pii,
-                                self.scan_options.verify_secrets,
-                            ] = form.toggles;
+                            form.apply_toggles(&mut self.scan_options);
                             self.start_scan();
                         } else {
                             form.focus = form.errors.iter().position(|s| !s.is_empty()).unwrap();
