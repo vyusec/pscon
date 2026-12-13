@@ -19,6 +19,34 @@ before publishing the tagged revision.
    registry's source revision, and attaches the CLI tarball and SHA-256 checksum
    to its GitHub release.
 
+## Beta releases (from the `beta` branch)
+
+The `beta` branch is the integration line for upcoming features. It publishes
+**beta versions only** — never to crates.io, and never as GitHub's "latest"
+release:
+
+1. Open Actions → **Run beta release** → **Run workflow**, select `beta`, and
+   choose the base version (`next-minor` default, or `next-patch` /
+   `next-major`). The workflow refuses to run from any other branch.
+2. It runs the full CI suite, then tags the current `beta` commit
+   `vX.Y.Z-beta.N` (X.Y.Z = next stable above the latest stable tag, N =
+   1 + the number of existing betas for that base). Empty betas (no commits
+   since the previous beta) are refused.
+3. It builds the CLI bundle and creates a GitHub **prerelease** with the
+   `pscon-X.Y.Z-beta.N-<target>` tarball and checksum attached.
+
+```bash
+gh workflow run beta-release.yml --repo vyusec/pscon --ref beta -f base=next-minor
+```
+
+The crate version on `beta` deliberately stays a stable number
+(`check-release.py` enforces Cargo.toml/Cargo.lock/CHANGELOG consistency in
+CI); only the tag carries `-beta.N`. When the beta line is ready, the stable
+release is cut from `main` as usual (`Run release`), and `beta` is fast-
+forwarded/rebased onto the new main. Tag pushes of beta tags trigger
+`publish.yml`, whose guard detects the `-beta.N` shape and skips the stable
+publish job with a notice instead of failing.
+
 For example, with the source currently at `0.1.0`, a patch release creates `0.1.1`:
 
 ```bash
