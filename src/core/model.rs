@@ -141,10 +141,11 @@ pub struct Asset {
     pub sha256: Option<String>,
     pub source: Option<String>,
     pub fetched_at: DateTime<Utc>,
-    /// `live` for a current file, `archive` for a Wayback snapshot.
+    /// `live` for a current file, otherwise the historical source name
+    /// (`archive` / `arquivo` / `commoncrawl`).
     #[serde(default = "default_origin")]
     pub origin: String,
-    /// Wayback timestamp (`YYYYMMDDHHMMSS`) when `origin == "archive"`.
+    /// Capture timestamp (`YYYYMMDDHHMMSS`) for any historical source.
     #[serde(default)]
     pub archive_timestamp: Option<String>,
 }
@@ -189,13 +190,15 @@ pub struct SecretFinding {
     pub validated: Option<bool>,
     pub context: Option<String>,
     pub discovered_at: DateTime<Utc>,
-    /// `live` for a current file, `archive` for a Wayback snapshot.
+    /// `live` for a current file, otherwise the historical source name
+    /// (`archive` / `arquivo` / `commoncrawl`).
     #[serde(default = "default_origin")]
     pub origin: String,
-    /// Wayback timestamp (`YYYYMMDDHHMMSS`) when `origin == "archive"`.
+    /// Capture timestamp (`YYYYMMDDHHMMSS`) for any historical source.
     #[serde(default)]
     pub archive_timestamp: Option<String>,
-    /// `live`/`archive` is not enough: this keeps the original archived URL.
+    /// Original archived URL, preserved distinctly from `asset_url`
+    /// (which may carry the same URL for historical findings).
     #[serde(default)]
     pub original_url: Option<String>,
     /// Smart exposure classification (see `engine::verifier`): e.g.
@@ -215,12 +218,20 @@ pub struct SecretFinding {
     pub validation_detail: String,
 }
 
-/// Canonical `origin` values: `live` for a current file, `archive` for a
-/// Wayback snapshot. Must stay in sync with `schemas/*.json` (pinned by a
+/// Canonical `origin` values: `live` for a current file; `archive`,
+/// `arquivo`, and `commoncrawl` for content captured by the respective
+/// historical source. Must stay in sync with `schemas/*.json` (pinned by a
 /// test in `engine::report`).
 pub const ORIGIN_LIVE: &str = "live";
 pub const ORIGIN_ARCHIVE: &str = "archive";
-pub const ORIGINS: [&str; 2] = [ORIGIN_LIVE, ORIGIN_ARCHIVE];
+pub const ORIGIN_ARQUIVO: &str = "arquivo";
+pub const ORIGIN_COMMONCRAWL: &str = "commoncrawl";
+pub const ORIGINS: [&str; 4] = [
+    ORIGIN_LIVE,
+    ORIGIN_ARCHIVE,
+    ORIGIN_ARQUIVO,
+    ORIGIN_COMMONCRAWL,
+];
 
 /// Canonical exposure classes emitted by the offline verifier
 /// (`engine::verifier::CLASS_*`). Must stay in sync with the JSON schemas.
@@ -297,19 +308,21 @@ pub struct Finding {
 impl Finding {
     /// Project a stored secret finding into the unified v1 shape.
     ///
-    /// `url` decision: prefer `original_url` (the pre-archive URL) and fall
-    /// back to `asset_url`. For archive findings `asset_url` already
+    /// `url` decision: prefer `original_url` (the pre-capture URL) and fall
+    /// back to `asset_url`. For historical findings `asset_url` already
     /// carries the original URL (see `engine::scan`), so this agrees with
     /// the Location/URI used in the markdown/HTML/SARIF reports and with
-    /// the TUI's original-URL display. The Wayback *replay* URL
-    /// (`web.archive.org/web/<ts>id_/...`) is never stored or emitted.
+    /// the TUI's original-URL display. A source replay URL
+    /// (`<source-host>/web/<ts>id_/...` etc.) is never stored or emitted.
     ///
     /// `risk` is clamped to `0.0..=1.0` (non-finite becomes `0.0`) so the
     /// projection always satisfies `finding.v1.json`. `evidence` is the
     /// masked value, never raw. `confidence` is `None`: `SecretFinding`
     /// carries no calibrated confidence (its `risk` is the score).
     /// Unknown enum strings are dropped to `None` rather than emitted, so
-    /// the projection never violates the v1 schema enums.
+    /// the projection never violates the v1 schema enums — except
+    /// `origin`, where any known historical origin is preserved and only
+    /// unknown values fall back to `live`.
     pub fn from_secret(secret: &SecretFinding) -> Self {
         let risk = if secret.risk.is_finite() {
             secret.risk.clamp(0.0, 1.0)
@@ -320,8 +333,8 @@ impl Finding {
             Some(u) if !u.is_empty() => Some(u.clone()),
             _ => (!secret.asset_url.is_empty()).then(|| secret.asset_url.clone()),
         };
-        let origin = if secret.origin == ORIGIN_ARCHIVE {
-            Some(ORIGIN_ARCHIVE.to_string())
+        let origin = if ORIGINS.contains(&secret.origin.as_str()) {
+            Some(secret.origin.clone())
         } else {
             Some(ORIGIN_LIVE.to_string())
         };

@@ -17,7 +17,6 @@ use tracing::info;
 use url::Url;
 use uuid::Uuid;
 
-use crate::engine::archive::{ArchiveClient, ArchivedSnapshot};
 use crate::engine::classify::{classify_content_type, is_static};
 use crate::engine::decision::{
     DecisionEngine, EndpointTriage, SecretTriage, heuristic_endpoint, heuristic_secret,
@@ -28,6 +27,7 @@ use crate::engine::hunter::secrets::SecretCandidate;
 use crate::engine::normalize::{Normalizer, is_page_url};
 use crate::engine::parse::{self, Extracted};
 use crate::engine::report;
+use crate::engine::sources::{HistoricalSource, SourceSnapshot, enabled_sources_from_config};
 use crate::engine::verifier;
 
 #[derive(Debug, Clone)]
@@ -47,14 +47,20 @@ pub struct ScanOptions {
     pub cookie: Option<String>,
     /// Opt-in Wayback hunting for historical JS of this target.
     pub archive_enabled: bool,
-    /// discovered snapshots: `max_snapshots` fetches per scan. Scans whose
-    /// original is IN scope only — see `ArchiveClient::discover_js`.
+    /// Opt-in Arquivo.pt hunting for historical JS of this target.
+    pub arquivo_enabled: bool,
+    /// Opt-in Common Crawl hunting for historical JS of this target.
+    pub commoncrawl_enabled: bool,
+    /// Per-source discovery pool size (per enabled historical source).
+    /// Defaults to 2x the shared success cap so failed fetches (which do
+    /// not consume the cap) can be replaced by alternates; see
+    /// `ScanSession::hunt_historical`.
     pub archive_discovery_size: usize,
-    /// Max archived JS snapshots *successfully fetched and hunted* per
-    /// scan. Failed fetches do NOT consume this budget; see
-    /// `ScanSession::hunt_archive`.
+    /// Shared cap on historical JS snapshots *successfully fetched and
+    /// hunted* per scan, across ALL enabled sources. Failed fetches do
+    /// NOT consume this budget; see `ScanSession::hunt_historical`.
     pub archive_max_snapshots: usize,
-    /// Also hunt PII in live + archived JS.
+    /// Also hunt PII in live + historical JS.
     pub scan_pii: bool,
     /// Opt-in live provider verification of classified credentials.
     pub verify_secrets: bool,
@@ -83,6 +89,8 @@ impl ScanOptions {
             headers: Vec::new(),
             cookie: None,
             archive_enabled: config.recon.archive_enabled,
+            arquivo_enabled: config.recon.arquivo_enabled,
+            commoncrawl_enabled: config.recon.commoncrawl_enabled,
             // Discover a wider-than-cap pool so failed fetches (which do
             // not consume the success cap) can be replaced by alternates.
             archive_discovery_size: config
@@ -106,17 +114,18 @@ impl ScanOptions {
 /// order, so concurrency cannot change which candidates get verified.
 const SECRET_VERIFY_CONCURRENCY: usize = 4;
 
-/// Per-snapshot wall-clock bound for one archive replay fetch. The
-/// archive client's own request timeout also applies; this bounds the
-/// whole `fetch_snapshot` future (including stream reads) so one stuck
-/// snapshot cannot stall the archive phase indefinitely.
+/// Per-snapshot wall-clock bound for one historical replay fetch. The
+/// source client's own request timeout also applies; this bounds the
+/// whole `fetch_text` future (including stream reads) so one stuck
+/// snapshot cannot stall the historical phase indefinitely.
 const ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS: u64 = 60;
 
 /// Dedupe key for a secret candidate within one scan. `asset_url` is the
 /// file the text came from (live final URL, or the *original* URL for
-/// archive snapshots — deliberately NOT the replay URL, so the same file
+/// historical snapshots — deliberately NOT the replay URL, so the same file
 /// discovered at two timestamps with identical content is one finding,
-/// while live vs archive remain two findings via `origin`).
+/// while live vs each historical source remain distinct findings via
+/// `origin` (the origin string distinguishes sources).
 fn secret_dedupe_key(candidate: &SecretCandidate, asset_url: &str, origin: &str) -> String {
     format!(
         "{}:{}:{}:{}:{}",
@@ -230,10 +239,21 @@ fn lookup_raw_candidate(
     matches.first().map(|c| (*c).clone())
 }
 
-/// Whether an archived snapshot's *original* URL is in scope. Checked
-/// before `fetch_snapshot` is ever called: an out-of-scope original must
-/// never be fetched via its Wayback replay URL.
-fn snapshot_in_scope(scope: &Scope, snap: &ArchivedSnapshot) -> bool {
+/// Provenance of hunted text: `live` content passes `None`; historical
+/// content passes the source origin plus capture timestamp and original
+/// URL. The origin string distinguishes sources in dedupe keys and
+/// findings (archive vs arquivo vs commoncrawl stay separate).
+#[derive(Debug, Clone, Copy)]
+struct HistoricalProvenance<'a> {
+    origin: &'a str,
+    timestamp: &'a str,
+    original_url: &'a str,
+}
+
+/// Whether a historical snapshot's *original* URL is in scope. Checked
+/// before `fetch_text` is ever called: an out-of-scope original must
+/// never be fetched via the source's replay mechanism.
+fn snapshot_in_scope(scope: &Scope, snap: &SourceSnapshot) -> bool {
     Url::parse(&snap.original_url)
         .map(|u| scope.is_allowed(&u))
         .unwrap_or(false)
@@ -286,7 +306,7 @@ impl ScanEngine {
             session.enqueue_page_links(0);
             session.drain_pages().await?;
             session.drain_assets().await?;
-            session.hunt_archive().await;
+            session.hunt_historical().await;
             session.finalize().await
         }
         .await;
@@ -348,7 +368,7 @@ impl ScanEngine {
             session.enqueue_page_links(0);
             session.drain_pages().await?;
             session.drain_assets().await?;
-            session.hunt_archive().await;
+            session.hunt_historical().await;
             session.finalize().await
         }
         .await;
@@ -474,7 +494,7 @@ impl ScanSession {
     }
 
     /// HTML ingest with an explicit origin. Live pages pass `None`;
-    /// archived content is never fed as HTML today, but the origin is
+    /// historical content is never fed as HTML today, but the origin is
     /// threaded so inline `<script>` hunting keeps the caller's origin
     /// instead of silently becoming "live".
     fn ingest_html_origin(
@@ -482,11 +502,11 @@ impl ScanSession {
         base: &Url,
         html: &str,
         source: Option<String>,
-        archive: Option<(&str, &str)>,
+        provenance: Option<HistoricalProvenance<'_>>,
     ) {
         self.seen_pages.insert(base.to_string());
         let extracted = parse::html::parse(html, base);
-        self.process_extracted_origin(extracted, base, source.clone(), archive);
+        self.process_extracted_origin(extracted, base, source.clone(), provenance);
         self.add_endpoint(base, "GET", source, Some("page".into()));
     }
 
@@ -494,15 +514,15 @@ impl ScanSession {
         self.ingest_text_origin(base, kind, text, source, None);
     }
 
-    /// Like `ingest_text` but tags findings/assets as archived when
-    /// `archive` is `Some((timestamp, original_url))`.
+    /// Like `ingest_text` but tags findings/assets with historical
+    /// provenance when `provenance` is `Some(..)`.
     fn ingest_text_origin(
         &mut self,
         base: &Url,
         kind: AssetKind,
         text: &str,
         source: Option<String>,
-        archive: Option<(&str, &str)>,
+        provenance: Option<HistoricalProvenance<'_>>,
     ) {
         let extracted = parse::parse(kind, text, base);
         let is_source_map = kind == AssetKind::SourceMap;
@@ -520,9 +540,9 @@ impl ScanSession {
         };
         self.process_extracted(hunt_extracted, base, source.clone());
         if is_source_map {
-            self.hunt_source_map_contents(&extracted, base, archive);
+            self.hunt_source_map_contents(&extracted, base, provenance);
         } else if Self::is_huntable_text_kind(kind) {
-            self.scan_secrets_origin(base, text, archive);
+            self.scan_secrets_origin(base, text, provenance);
         }
     }
 
@@ -535,7 +555,7 @@ impl ScanSession {
         extracted: Extracted,
         base: &Url,
         source: Option<String>,
-        archive: Option<(&str, &str)>,
+        provenance: Option<HistoricalProvenance<'_>>,
     ) {
         for asset in extracted.assets {
             if let Ok(url) = Url::parse(&asset.url) {
@@ -569,7 +589,7 @@ impl ScanSession {
                     AssetKind::JavaScript,
                     &script,
                     source.clone(),
-                    archive,
+                    provenance,
                 );
             }
         }
@@ -740,12 +760,12 @@ impl ScanSession {
     /// original JS from the same in-scope host tree as the map itself, so
     /// it is hunted as JavaScript under the map's asset URL and origin.
     /// Findings keep the map's `asset_url` (the unit that was fetched) and
-    /// carry the map's origin (live/archive).
+    /// carry the map's origin (live or the historical source).
     fn hunt_source_map_contents(
         &mut self,
         extracted: &Extracted,
         base: &Url,
-        archive: Option<(&str, &str)>,
+        provenance: Option<HistoricalProvenance<'_>>,
     ) {
         let asset_url = base.to_string();
         for (i, content) in extracted.inline_scripts.iter().enumerate() {
@@ -757,20 +777,25 @@ impl ScanSession {
             // numbers are relative to the embedded source, which is the
             // useful location for a source-map finding.
             let _ = i;
-            self.scan_secrets_origin_text(&asset_url, content, archive);
+            self.scan_secrets_origin_text(&asset_url, content, provenance);
         }
     }
 
-    fn scan_secrets_origin(&mut self, base: &Url, text: &str, archive: Option<(&str, &str)>) {
+    fn scan_secrets_origin(
+        &mut self,
+        base: &Url,
+        text: &str,
+        provenance: Option<HistoricalProvenance<'_>>,
+    ) {
         let asset_url = base.to_string();
-        self.scan_secrets_origin_text(&asset_url, text, archive);
+        self.scan_secrets_origin_text(&asset_url, text, provenance);
     }
 
     fn scan_secrets_origin_text(
         &mut self,
         asset_url: &str,
         text: &str,
-        archive: Option<(&str, &str)>,
+        provenance: Option<HistoricalProvenance<'_>>,
     ) {
         if !self.config.recon.scan_secrets && !self.options.scan_pii {
             return;
@@ -782,11 +807,11 @@ impl ScanSession {
             self.options.scan_pii,
         );
         for candidate in candidates {
-            let (origin, archive_ts, original_url) = match archive {
-                Some((ts, orig)) => (
-                    "archive".to_string(),
-                    Some(ts.to_string()),
-                    Some(orig.to_string()),
+            let (origin, archive_ts, original_url) = match provenance {
+                Some(prov) => (
+                    prov.origin.to_string(),
+                    Some(prov.timestamp.to_string()),
+                    Some(prov.original_url.to_string()),
                 ),
                 None => ("live".to_string(), None, None),
             };
@@ -840,164 +865,164 @@ impl ScanSession {
         }
     }
 
-    /// Opt-in Wayback hunting: discover archived JS for the target host,
-    /// fetch newest snapshot per unique file, hunt secrets+PII in it.
-    /// Findings are tagged `origin="archive"` with timestamp + original URL.
-    /// Failures are logged, never fatal to the scan.
+    /// Opt-in historical hunting: discover captured JS for the target
+    /// host across every enabled source (archive / arquivo /
+    /// commoncrawl, in that order), fetch newest snapshot per unique
+    /// file, hunt secrets+PII in it. Findings are tagged with the
+    /// source origin + timestamp + original URL. A per-source failure
+    /// is logged and hunting continues with the remaining sources;
+    /// nothing here is fatal to the scan.
     ///
-    /// Cap semantics: `archive_max_snapshots` counts snapshots that were
-    /// *successfully fetched and hunted*. Failed fetches do not consume
-    /// the budget. Discovery therefore asks for a wider pool
-    /// (`archive_discovery_size`, default 2× the cap) so a failure can be
-    /// replaced by the next-oldest alternate snapshot; once the success
-    /// cap is reached the remaining pool is not fetched at all. All
-    /// fetches run concurrently bounded by the configured asset
-    /// concurrency (`general.concurrency`), same as live asset fetching,
-    /// and each snapshot fetch has its own wall-clock timeout.
+    /// Cap semantics: `archive_max_snapshots` is a SHARED success cap
+    /// across all sources - it counts snapshots *successfully fetched
+    /// and hunted*, whichever source they came from. Failed fetches do
+    /// not consume the budget. Discovery therefore asks each source for
+    /// a wider pool (`archive_discovery_size`, default 2x the cap) so a
+    /// failure can be replaced by the next-oldest alternate snapshot;
+    /// once the shared success cap is reached no further snapshots are
+    /// fetched and remaining sources are not even queried. Fetches run
+    /// concurrently bounded by the configured asset concurrency
+    /// (`general.concurrency`), same as live asset fetching, and each
+    /// snapshot fetch has its own wall-clock timeout.
     ///
-    /// Termination guard: at most `archive_discovery_size` snapshots are
-    /// ever attempted (the pool is finite), so a permanently failing
-    /// archive cannot loop. The pool size is additionally bounded by a
-    /// hard ceiling derived from the discovery size.
-    async fn hunt_archive(&mut self) {
-        if !self.options.archive_enabled {
+    /// Termination guard: each source's pool is finite (at most
+    /// `archive_discovery_size` attempts per source), so permanently
+    /// failing sources cannot loop.
+    async fn hunt_historical(&mut self) {
+        let sources = enabled_sources_from_config(&self.options, &self.config);
+        if sources.is_empty() {
             return;
         }
         let cap = self.options.archive_max_snapshots.max(1);
         let discovery = self.options.archive_discovery_size.max(cap).max(1);
-        let client = match ArchiveClient::new(
-            &self.config.general.user_agent,
-            self.config.general.timeout_secs,
-            self.config.general.max_body_bytes,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                self.log("warn", format!("archive client unavailable: {err}"));
-                return;
-            }
-        };
-        let client = Arc::new(client);
-        self.emit_stage(
-            "archive",
-            format!("querying web.archive.org for {}", self.target),
-            0.70,
-        );
-        let snaps = match client
-            .discover_js(
-                &self.target,
-                discovery,
-                self.config.recon.archive_from_year,
-                self.config.recon.archive_to_year,
-            )
-            .await
-        {
-            Ok(s) => s,
-            Err(err) => {
-                self.log("warn", format!("archive CDX lookup failed: {err}"));
-                return;
-            }
-        };
-        if snaps.is_empty() {
-            self.log(
-                "info",
-                format!("no archived JS snapshots for {}", self.target),
-            );
-            return;
-        }
-        self.log(
-            "info",
-            format!(
-                "hunting {} archived JS snapshot(s) from Wayback",
-                snaps.len()
-            ),
-        );
         let concurrency = self.config.general.concurrency.max(1);
         let semaphore = Arc::new(Semaphore::new(concurrency));
-        // Scope filter BEFORE any fetch: out-of-scope originals are
-        // dropped from the pool here, so their replay URLs are never
-        // requested. (record_archived_snapshot re-checks defensively.)
-        let mut pending: Vec<Arc<ArchivedSnapshot>> = snaps
-            .into_iter()
-            .filter(|s| snapshot_in_scope(&self.scope, s))
-            .map(Arc::new)
-            .collect();
-        // Newest-first is preserved by discover_js; keep that order so
-        // the success cap also prefers the newest snapshots.
         let mut hunted = 0usize;
-        while hunted < cap && !pending.is_empty() {
-            let batch_size = concurrency.min(pending.len());
-            let mut batch: Vec<Arc<ArchivedSnapshot>> = pending.drain(..batch_size).collect();
-            // Fetch the whole batch concurrently (bounded by semaphore).
-            let mut futures = Vec::new();
-            for snap in batch.drain(..) {
-                let permit = semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("archive semaphore closed");
-                let client = client.clone();
-                let snap_clone = snap.clone();
-                futures.push(async move {
-                    let _permit = permit;
-                    let result = tokio::time::timeout(
-                        Duration::from_secs(ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS),
-                        client.fetch_snapshot(&snap_clone),
-                    )
-                    .await;
-                    (snap_clone, result)
-                });
+        for source in &sources {
+            if hunted >= cap {
+                break;
             }
-            let results = join_all(futures).await;
-            for (snap, result) in results {
-                if hunted >= cap {
-                    break;
+            let name = source.name();
+            self.emit_stage(
+                "historical",
+                format!("querying {name} for captured JS of {}", self.target),
+                0.70,
+            );
+            let snaps = match source
+                .discover_js(
+                    &self.target,
+                    discovery,
+                    self.config.recon.archive_from_year,
+                    self.config.recon.archive_to_year,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    self.log(
+                        "warn",
+                        format!("{name} discovery failed for {}: {err}", self.target),
+                    );
+                    continue;
                 }
-                let text = match result {
-                    Ok(Ok(t)) => t,
-                    Ok(Err(err)) => {
-                        self.log(
-                            "warn",
-                            format!(
-                                "archive fetch failed {} @{}: {err}",
-                                snap.original_url, snap.timestamp
-                            ),
-                        );
-                        continue;
+            };
+            if snaps.is_empty() {
+                self.log(
+                    "info",
+                    format!("no captured JS snapshots from {name} for {}", self.target),
+                );
+                continue;
+            }
+            // Scope filter BEFORE any fetch: out-of-scope originals are
+            // dropped from the pool here, so their replay URLs are never
+            // requested. (record_historical_snapshot re-checks defensively.)
+            let mut pending: Vec<Arc<SourceSnapshot>> = snaps
+                .into_iter()
+                .filter(|s| snapshot_in_scope(&self.scope, s))
+                .map(Arc::new)
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            // Newest-first is preserved by discover_js; keep that order so
+            // the shared success cap also prefers the newest snapshots.
+            while hunted < cap && !pending.is_empty() {
+                let batch_size = concurrency.min(pending.len());
+                let mut batch: Vec<Arc<SourceSnapshot>> = pending.drain(..batch_size).collect();
+                let mut futures = Vec::new();
+                for snap in batch.drain(..) {
+                    let permit = semaphore
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("historical semaphore closed");
+                    let source = source.clone();
+                    let snap_clone = snap.clone();
+                    futures.push(async move {
+                        let _permit = permit;
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS),
+                            source.fetch_text(&snap_clone),
+                        )
+                        .await;
+                        (snap_clone, result)
+                    });
+                }
+                let results = join_all(futures).await;
+                for (snap, result) in results {
+                    if hunted >= cap {
+                        break;
                     }
-                    Err(_elapsed) => {
-                        self.log(
-                            "warn",
-                            format!(
-                                "archive fetch timed out {} @{} after {}s",
-                                snap.original_url,
-                                snap.timestamp,
-                                ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS
-                            ),
-                        );
-                        continue;
-                    }
-                };
-                self.record_archived_snapshot(&snap, &text);
-                hunted += 1;
+                    let text = match result {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(err)) => {
+                            self.log(
+                                "warn",
+                                format!(
+                                    "{name} fetch failed {} @{}: {err}",
+                                    snap.original_url, snap.timestamp
+                                ),
+                            );
+                            continue;
+                        }
+                        Err(_elapsed) => {
+                            self.log(
+                                "warn",
+                                format!(
+                                    "{name} fetch timed out {} @{} after {}s",
+                                    snap.original_url,
+                                    snap.timestamp,
+                                    ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                    self.record_historical_snapshot(&snap, &text);
+                    hunted += 1;
+                }
             }
         }
         if hunted > 0 {
             self.log(
                 "info",
-                format!("hunted {hunted} archived snapshot(s) (cap {cap})"),
+                format!("hunted {hunted} historical snapshot(s) (shared cap {cap})"),
             );
         }
     }
 
-    /// Scope-check, record, and hunt one already-fetched archived
-    /// snapshot. Scope is enforced here *before* any fetch happens in
-    /// `hunt_archive`: the fetch loop never calls `fetch_snapshot` for a
+    /// Scope-check, record, and hunt one already-fetched historical
+    /// snapshot. Scope is enforced *before* any fetch happens in
+    /// `hunt_historical`: the fetch loop never calls `fetch_text` for a
     /// snapshot whose original URL is out of scope (filtered in
-    /// `fetch_archived_snapshot` before the semaphore batch is built —
-    /// see the scope filter in `hunt_archive`'s batch construction via
-    /// `is_in_scope_snapshot`). This function re-checks defensively so
+    /// `hunt_historical` before the semaphore batch is built via
+    /// `snapshot_in_scope`). This function re-checks defensively so
     /// direct callers cannot hunt an out-of-scope original either.
-    fn record_archived_snapshot(&mut self, snap: &ArchivedSnapshot, text: &str) {
+    ///
+    /// Asset provenance: `origin` is the snapshot's source, the asset
+    /// `source` is `"{source}:{timestamp}"`, and the content type is
+    /// `"application/javascript ({source})"`.
+    fn record_historical_snapshot(&mut self, snap: &SourceSnapshot, text: &str) {
         let Ok(orig_url) = Url::parse(&snap.original_url) else {
             return;
         };
@@ -1007,60 +1032,68 @@ impl ScanSession {
         if text.trim().is_empty() {
             return;
         }
-        // Record the archived asset itself.
         let asset = Asset {
             id: Uuid::new_v4(),
             scan_id: self.scan_id,
             url: snap.original_url.clone(),
             kind: AssetKind::JavaScript,
-            content_type: Some("application/javascript (wayback)".into()),
+            content_type: Some(format!("application/javascript ({})", snap.source)),
             status: Some(snap.status),
             size: text.len(),
             sha256: Some(sha256_hex(text.as_bytes())),
-            source: Some(format!("wayback:{}", snap.timestamp)),
+            source: Some(format!("{}:{}", snap.source, snap.timestamp)),
             fetched_at: chrono::Utc::now(),
-            origin: "archive".into(),
+            origin: snap.source.to_string(),
             archive_timestamp: Some(snap.timestamp.clone()),
         };
         if let Err(err) = self.store.insert_asset(&asset) {
-            self.log("warn", format!("failed to store archived asset: {err}"));
+            self.log("warn", format!("failed to store historical asset: {err}"));
         }
         self.events.scan(ScanEvent::Asset {
             scan_id: self.scan_id,
             asset,
         });
         self.asset_count += 1;
-        // Parse endpoints from archived JS too, then hunt secrets+PII.
-        // The archive origin is propagated so findings from archived
-        // endpoints/assets are tagged archive instead of live.
-        let base = orig_url.clone();
+        // Parse endpoints from historical JS too, then hunt secrets+PII.
+        // The source origin is propagated so findings from historical
+        // endpoints/assets are tagged with that origin instead of live.
+        let provenance = HistoricalProvenance {
+            origin: snap.source,
+            timestamp: &snap.timestamp,
+            original_url: &snap.original_url,
+        };
         self.ingest_text_origin(
-            &base,
+            &orig_url,
             AssetKind::JavaScript,
             text,
-            Some(format!("wayback:{}", snap.timestamp)),
-            Some((&snap.timestamp, &snap.original_url)),
+            Some(format!("{}:{}", snap.source, snap.timestamp)),
+            Some(provenance),
         );
     }
 
-    /// Single-snapshot path (scope-check → timed fetch → record). The
-    /// batch path in `hunt_archive` inlines the same steps for bounded
-    /// concurrency; this helper remains for targeted/single use and is
-    /// exercised by unit tests.
+    /// Single-snapshot path (scope-check, timed fetch, record). The
+    /// batch path in `hunt_historical` inlines the same steps for
+    /// bounded concurrency; this helper remains for targeted/single use
+    /// and is exercised by unit tests.
     #[allow(dead_code)]
-    async fn hunt_one_snapshot(&mut self, client: &ArchiveClient, snap: &ArchivedSnapshot) {
+    async fn hunt_one_snapshot(
+        &mut self,
+        source: &Arc<dyn HistoricalSource>,
+        snap: &SourceSnapshot,
+    ) {
         // Scope: the *original* URL must belong to the target scope.
         // Checked BEFORE any fetch: an out-of-scope original is never
-        // fetched via its replay URL.
+        // fetched via its replay mechanism.
         let Ok(orig_url) = Url::parse(&snap.original_url) else {
             return;
         };
         if !self.scope.is_allowed(&orig_url) {
             return;
         }
+        let name = source.name();
         let text = match tokio::time::timeout(
             Duration::from_secs(ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS),
-            client.fetch_snapshot(snap),
+            source.fetch_text(snap),
         )
         .await
         {
@@ -1069,7 +1102,7 @@ impl ScanSession {
                 self.log(
                     "warn",
                     format!(
-                        "archive fetch failed {} @{}: {err}",
+                        "{name} fetch failed {} @{}: {err}",
                         snap.original_url, snap.timestamp
                     ),
                 );
@@ -1079,14 +1112,14 @@ impl ScanSession {
                 self.log(
                     "warn",
                     format!(
-                        "archive fetch timed out {} @{}",
+                        "{name} fetch timed out {} @{}",
                         snap.original_url, snap.timestamp
                     ),
                 );
                 return;
             }
         };
-        self.record_archived_snapshot(snap, &text);
+        self.record_historical_snapshot(snap, &text);
     }
 
     async fn drain_pages(&mut self) -> Result<()> {
@@ -1766,13 +1799,21 @@ mod scan_tests {
             .collect()
     }
 
-    fn snapshot(ts: &str, original: &str) -> crate::engine::archive::ArchivedSnapshot {
-        crate::engine::archive::ArchivedSnapshot {
+    fn snapshot(source: &'static str, ts: &str, original: &str) -> SourceSnapshot {
+        SourceSnapshot {
+            source,
             timestamp: ts.into(),
             original_url: original.into(),
-            replay_url: crate::engine::archive::replay_url(ts, original),
-            status: 200,
             digest: None,
+            status: 200,
+        }
+    }
+
+    fn prov<'a>(origin: &'a str, ts: &'a str, orig: &'a str) -> HistoricalProvenance<'a> {
+        HistoricalProvenance {
+            origin,
+            timestamp: ts,
+            original_url: orig,
         }
     }
 
@@ -1780,12 +1821,16 @@ mod scan_tests {
     fn config_defaults_match_scan_options_and_example() {
         let config = Config::default();
         assert!(!config.recon.archive_enabled);
+        assert!(!config.recon.arquivo_enabled);
+        assert!(!config.recon.commoncrawl_enabled);
         assert_eq!(config.recon.archive_max_snapshots, 25);
         assert!(config.recon.scan_pii);
         assert!(!config.recon.verify_secrets);
         assert_eq!(config.recon.max_secret_verifications, 25);
         let options = ScanOptions::from_config(&config);
         assert!(!options.archive_enabled);
+        assert!(!options.arquivo_enabled);
+        assert!(!options.commoncrawl_enabled);
         assert_eq!(options.archive_max_snapshots, 25);
         assert!(options.scan_pii);
         assert!(!options.verify_secrets);
@@ -1797,12 +1842,16 @@ mod scan_tests {
     fn config_custom_values_flow_into_options() {
         let mut config = Config::default();
         config.recon.archive_enabled = true;
+        config.recon.arquivo_enabled = true;
+        config.recon.commoncrawl_enabled = true;
         config.recon.archive_max_snapshots = 7;
         config.recon.scan_pii = false;
         config.recon.verify_secrets = true;
         config.recon.max_secret_verifications = 3;
         let options = ScanOptions::from_config(&config);
         assert!(options.archive_enabled);
+        assert!(options.arquivo_enabled);
+        assert!(options.commoncrawl_enabled);
         assert_eq!(options.archive_max_snapshots, 7);
         assert!(!options.scan_pii);
         assert!(options.verify_secrets);
@@ -1821,6 +1870,13 @@ mod scan_tests {
         assert_eq!(a, b);
         // Live vs archive stay distinct (intended: origin differs).
         assert_ne!(a, secret_dedupe_key(&c, asset, "live"));
+        // Each historical source is distinct: same file captured by
+        // arquivo is a separate finding from the archive capture.
+        assert_ne!(a, secret_dedupe_key(&c, asset, "arquivo"));
+        assert_ne!(
+            secret_dedupe_key(&c, asset, "arquivo"),
+            secret_dedupe_key(&c, asset, "commoncrawl")
+        );
         // Different file stays distinct.
         assert_ne!(
             a,
@@ -1833,19 +1889,23 @@ mod scan_tests {
         let scope = CoreScope::from_target(&Url::parse("https://example.test/").unwrap());
         assert!(snapshot_in_scope(
             &scope,
-            &snapshot("20240101000000", "https://example.test/app.js")
+            &snapshot("archive", "20240101000000", "https://example.test/app.js")
         ));
         assert!(snapshot_in_scope(
             &scope,
-            &snapshot("20240101000000", "https://cdn.example.test/app.js")
+            &snapshot(
+                "arquivo",
+                "20240101000000",
+                "https://cdn.example.test/app.js"
+            )
         ));
         assert!(!snapshot_in_scope(
             &scope,
-            &snapshot("20240101000000", "https://evil.test/app.js")
+            &snapshot("commoncrawl", "20240101000000", "https://evil.test/app.js")
         ));
         assert!(!snapshot_in_scope(
             &scope,
-            &snapshot("20240101000000", "not a url")
+            &snapshot("archive", "20240101000000", "not a url")
         ));
     }
 
@@ -1975,16 +2035,53 @@ mod scan_tests {
             AssetKind::JavaScript,
             &js,
             None,
-            Some(("20240101000000", "https://example.test/app.js")),
+            Some(prov(
+                "archive",
+                "20240101000000",
+                "https://example.test/app.js",
+            )),
         );
         session.ingest_text_origin(
             &base,
             AssetKind::JavaScript,
             &js,
             None,
-            Some(("20250101000000", "https://example.test/app.js")),
+            Some(prov(
+                "archive",
+                "20250101000000",
+                "https://example.test/app.js",
+            )),
         );
         assert_eq!(session.secrets.len(), 2, "live + one archive finding");
+        // Same file from arquivo is a third, distinct finding (origin
+        // distinguishes sources); a second arquivo timestamp dedupes.
+        session.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            &js,
+            None,
+            Some(prov(
+                "arquivo",
+                "20240101000000",
+                "https://example.test/app.js",
+            )),
+        );
+        session.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            &js,
+            None,
+            Some(prov(
+                "arquivo",
+                "20250101000000",
+                "https://example.test/app.js",
+            )),
+        );
+        assert_eq!(
+            session.secrets.len(),
+            3,
+            "live + archive + arquivo findings"
+        );
         let origins: Vec<&str> = session
             .secrets
             .values()
@@ -1992,6 +2089,7 @@ mod scan_tests {
             .collect();
         assert!(origins.contains(&"live"));
         assert!(origins.contains(&"archive"));
+        assert!(origins.contains(&"arquivo"));
     }
 
     #[tokio::test]
@@ -2022,18 +2120,66 @@ mod scan_tests {
     }
 
     #[tokio::test]
-    async fn record_archived_snapshot_dedupes_across_timestamps() {
+    async fn record_historical_snapshot_dedupes_across_timestamps_per_source() {
         let mut session = test_session().await;
         let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
         let js = format!("const k = '{stripe}';");
-        let s1 = snapshot("20240101000000", "https://example.test/app.js");
-        let s2 = snapshot("20250101000000", "https://example.test/app.js");
-        session.record_archived_snapshot(&s1, &js);
-        session.record_archived_snapshot(&s2, &js);
-        assert_eq!(session.secrets.len(), 1);
+        let s1 = snapshot("archive", "20240101000000", "https://example.test/app.js");
+        let s2 = snapshot("archive", "20250101000000", "https://example.test/app.js");
+        session.record_historical_snapshot(&s1, &js);
+        session.record_historical_snapshot(&s2, &js);
+        assert_eq!(
+            session.secrets.len(),
+            1,
+            "same source + file dedupes across timestamps"
+        );
+        // Same file from a different source is a distinct finding.
+        let a1 = snapshot("arquivo", "20240101000000", "https://example.test/app.js");
+        session.record_historical_snapshot(&a1, &js);
+        assert_eq!(session.secrets.len(), 2, "arquivo capture stays distinct");
+        let finding = session
+            .secrets
+            .values()
+            .find(|f| f.origin == "arquivo")
+            .expect("arquivo finding");
+        assert_eq!(finding.archive_timestamp.as_deref(), Some("20240101000000"));
+        assert_eq!(
+            finding.original_url.as_deref(),
+            Some("https://example.test/app.js")
+        );
         // Out-of-scope original: never recorded/hunted even if fetched text is handed in.
-        let evil = snapshot("20240101000000", "https://evil.test/app.js");
-        session.record_archived_snapshot(&evil, &js);
-        assert_eq!(session.secrets.len(), 1);
+        let evil = snapshot("commoncrawl", "20240101000000", "https://evil.test/app.js");
+        session.record_historical_snapshot(&evil, &js);
+        assert_eq!(session.secrets.len(), 2);
+        // Asset provenance recorded per source in the store.
+        let assets = session
+            .store
+            .assets_for_scan(session.scan_id)
+            .expect("assets");
+        let arq = assets
+            .iter()
+            .find(|a| a.origin == "arquivo")
+            .expect("arquivo asset");
+        assert_eq!(arq.source.as_deref(), Some("arquivo:20240101000000"));
+        assert_eq!(
+            arq.content_type.as_deref(),
+            Some("application/javascript (arquivo)")
+        );
+        let arc = assets
+            .iter()
+            .find(|a| a.origin == "archive")
+            .expect("archive asset");
+        assert!(
+            matches!(
+                arc.source.as_deref(),
+                Some("archive:20240101000000") | Some("archive:20250101000000")
+            ),
+            "archive asset source: {:?}",
+            arc.source
+        );
+        assert_eq!(
+            arc.content_type.as_deref(),
+            Some("application/javascript (archive)")
+        );
     }
 }

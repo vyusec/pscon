@@ -30,6 +30,12 @@ verify_secrets = false
 max_secret_verifications = 25
 # Opt-in: also hunt historical JS for this target on web.archive.org.
 archive_enabled = false
+# Opt-in: also hunt historical JS for this target on arquivo.pt.
+arquivo_enabled = false
+# Opt-in: also hunt historical JS for this target on Common Crawl.
+commoncrawl_enabled = false
+# Shared success cap across every enabled historical source
+# (archive/arquivo/commoncrawl); failed fetches do not consume it.
 archive_max_snapshots = 25
 # archive_from_year = 0
 # archive_to_year = 0

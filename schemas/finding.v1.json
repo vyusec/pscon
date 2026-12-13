@@ -13,7 +13,7 @@
     "evidence": { "type": ["string", "null"] },
     "provider": { "type": ["string", "null"] },
     "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
-    "origin": { "enum": ["live", "archive", null] },
+    "origin": { "enum": ["live", "archive", "arquivo", "commoncrawl", null] },
     "exposure_class": {
       "type": ["string", "null"],
       "enum": [

@@ -1231,6 +1231,8 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 "Decision providers",
                 "Notifications",
                 "Archive.org history (Wayback JS)",
+                "Arquivo.pt history (JS)",
+                "Common Crawl history (JS)",
                 "PII hunting (email/phone/card/SSN/IBAN)",
                 "Verify secrets live (read-only, opt-in)",
             ];
@@ -1273,7 +1275,7 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 y += 1;
             }
             y += 1;
-            let submit_focused = form.focus == 10;
+            let submit_focused = form.focus == 12;
             let submit_style = if app.scan_running {
                 faint()
             } else if submit_focused {

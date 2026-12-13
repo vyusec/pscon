@@ -52,7 +52,16 @@ enum Commands {
         /// Also hunt historical JS for this target on web.archive.org.
         #[arg(long)]
         archive: bool,
-        /// Max archived JS snapshots to fetch (with --archive).
+        /// Also hunt historical JS for this target on arquivo.pt.
+        #[arg(long)]
+        arquivo: bool,
+        /// Also hunt historical JS for this target on Common Crawl.
+        #[arg(long)]
+        commoncrawl: bool,
+        /// Max historical JS snapshots to fetch successfully per scan,
+        /// shared across all enabled historical sources
+        /// (--archive/--arquivo/--commoncrawl). Failed fetches do not
+        /// consume this cap.
         #[arg(long)]
         archive_max: Option<usize>,
         /// Skip PII hunting in JS/text (emails/phones/cards/SSN/IBAN/IPs).
@@ -215,6 +224,8 @@ async fn main() -> Result<()> {
             no_decisions,
             no_notify,
             archive,
+            arquivo,
+            commoncrawl,
             archive_max,
             no_pii,
             verify_secrets,
@@ -244,12 +255,20 @@ async fn main() -> Result<()> {
             options.unsafe_verify = unsafe_verify;
             options.decisions = !no_decisions;
             options.notify = !no_notify;
-            // --archive / --archive-max ENABLE archive hunting for this
-            // scan only. The config's archive_max_snapshots is never
-            // overwritten unless --archive-max is explicitly given, so a
-            // config-disabled cap (e.g. a custom small budget) survives.
+            // --archive / --arquivo / --commoncrawl / --archive-max ENABLE
+            // historical hunting for this scan only. The config's
+            // archive_max_snapshots is never overwritten unless
+            // --archive-max is explicitly given, so a config-disabled cap
+            // (e.g. a custom small budget) survives. The cap is SHARED
+            // across every enabled historical source.
             if archive {
                 options.archive_enabled = true;
+            }
+            if arquivo {
+                options.arquivo_enabled = true;
+            }
+            if commoncrawl {
+                options.commoncrawl_enabled = true;
             }
             if let Some(value) = archive_max {
                 options.archive_max_snapshots = value;

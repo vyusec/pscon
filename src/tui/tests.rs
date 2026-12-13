@@ -125,7 +125,7 @@ fn form_text_and_paste_cannot_trigger_global_actions() {
     let Modal::Form(form) = &a.modal else {
         panic!()
     };
-    assert_eq!(form.focus, 10);
+    assert_eq!(form.focus, 12);
 }
 #[test]
 fn cli_target_opens_prefilled_form_and_no_target_opens_welcome() {
@@ -305,8 +305,8 @@ async fn local_scan_form_to_results_history_and_four_report_exports() {
     form.fields[1] = Input::new("0");
     form.fields[2] = Input::new("1");
     form.fields[3] = Input::new("1");
-    form.toggles = [false; 6];
-    form.focus = 10;
+    form.toggles = [false; 8];
+    form.focus = 12;
     key(&mut a, KeyCode::Enter);
     assert!(a.scan_running);
     assert_eq!(a.screen, Screen::Overview);
@@ -463,7 +463,7 @@ async fn ctrl_enter_submits_from_toggle_without_changing_its_value() {
         panic!()
     };
     form.focus = 4;
-    form.toggles = [false; 6];
+    form.toggles = [false; 8];
     a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     assert!(a.scan_running);
     assert!(!a.scan_options.verify);
@@ -534,15 +534,20 @@ fn form_toggles_round_trip_through_apply_and_reopen() {
     a.scan_options.decisions = false;
     a.scan_options.notify = true;
     a.scan_options.archive_enabled = false;
+    a.scan_options.arquivo_enabled = true;
+    a.scan_options.commoncrawl_enabled = false;
     a.scan_options.scan_pii = true;
     a.scan_options.verify_secrets = false;
     a.open_form(Some("https://example.test/".into()));
     let Modal::Form(form) = &a.modal else {
         panic!()
     };
-    assert_eq!(form.toggles, [true, false, true, false, true, false]);
+    assert_eq!(
+        form.toggles,
+        [true, false, true, false, true, false, true, false]
+    );
     // Flip every toggle, apply, reopen: toggles must reflect the new state.
-    let next = [false, true, false, true, false, true];
+    let next = [false, true, false, true, false, true, false, true];
     let mut scratch = a.scan_options.clone();
     form.apply_toggles(&mut scratch);
     // (form.toggles still holds the first pattern here)
@@ -552,10 +557,12 @@ fn form_toggles_round_trip_through_apply_and_reopen() {
             scratch.decisions,
             scratch.notify,
             scratch.archive_enabled,
+            scratch.arquivo_enabled,
+            scratch.commoncrawl_enabled,
             scratch.scan_pii,
             scratch.verify_secrets
         ),
-        (true, false, true, false, true, false)
+        (true, false, true, false, true, false, true, false)
     );
     let Modal::Form(form) = &mut a.modal else {
         panic!()
@@ -573,11 +580,17 @@ fn snapshot_scan_uses_config_defaults_not_form_toggles() {
     let mut a = app();
     // Operator enables the sensitive toggles in the manual form state.
     a.scan_options.archive_enabled = true;
+    a.scan_options.arquivo_enabled = true;
+    a.scan_options.commoncrawl_enabled = true;
     a.scan_options.verify_secrets = true;
     a.config.recon.archive_enabled = false;
+    a.config.recon.arquivo_enabled = false;
+    a.config.recon.commoncrawl_enabled = false;
     a.config.recon.verify_secrets = false;
     let snapshot_options = crate::engine::ScanOptions::from_config(&a.config);
     assert!(!snapshot_options.archive_enabled);
+    assert!(!snapshot_options.arquivo_enabled);
+    assert!(!snapshot_options.commoncrawl_enabled);
     assert!(!snapshot_options.verify_secrets);
     assert!(snapshot_options.scan_pii);
     // And the config defaults themselves are the documented ones.

@@ -23,7 +23,7 @@
           "validation_detail"
         ],
         "properties": {
-          "origin": { "enum": ["live", "archive"] },
+          "origin": { "enum": ["live", "archive", "arquivo", "commoncrawl"] },
           "archive_timestamp": { "type": ["string", "null"] },
           "original_url": { "type": ["string", "null"] },
           "exposure_class": {

@@ -3,13 +3,18 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::core::model::{
-    EXPOSURE_CLIENT_SAFE, EXPOSURE_PLACEHOLDER, EXPOSURE_PUBLIC_IDENTIFIER, ORIGIN_ARCHIVE,
-    ORIGIN_LIVE,
+    EXPOSURE_CLIENT_SAFE, EXPOSURE_PLACEHOLDER, EXPOSURE_PUBLIC_IDENTIFIER, ORIGINS,
 };
 use crate::core::{Config, ScanReport, Store};
 use anyhow::{Context, Result};
 use serde_json::json;
 use uuid::Uuid;
+
+/// True for any known non-live (`live`) origin: archive, arquivo, or
+/// commoncrawl captures render with their capture timestamp.
+fn is_historical_origin(origin: &str) -> bool {
+    ORIGINS.contains(&origin) && origin != crate::core::model::ORIGIN_LIVE
+}
 
 pub fn write_reports(store: &Store, scan_id: Uuid, config: &Config) -> Result<PathBuf> {
     let scan = store
@@ -143,9 +148,10 @@ fn render_markdown(report: &ScanReport) -> String {
         );
         let _ = writeln!(out, "|---:|---|---|---|---|---|---|");
         for secret in report.secrets.iter().take(100) {
-            let origin = if secret.origin == ORIGIN_ARCHIVE {
+            let origin = if is_historical_origin(&secret.origin) {
                 format!(
-                    "archive {}",
+                    "{} {}",
+                    escape_md(&secret.origin),
                     escape_md(secret.archive_timestamp.as_deref().unwrap_or("?"))
                 )
             } else {
@@ -272,16 +278,22 @@ fn render_html(report: &ScanReport) -> String {
     }
     out.push_str("<h2>Secrets &amp; PII</h2><table><tr><th>Risk</th><th>Rule</th><th>Provider</th><th>Class</th><th>Exposure reason</th><th>Origin</th><th>Masked value</th><th>Location</th><th>Validation</th></tr>");
     for secret in &report.secrets {
-        let origin = if secret.origin == ORIGIN_ARCHIVE {
+        let origin = if is_historical_origin(&secret.origin) {
             let ts = secret.archive_timestamp.as_deref().unwrap_or("?");
             let original = secret.original_url.as_deref().unwrap_or("");
+            let origin_name = html_escape(&secret.origin);
             if original.is_empty() || original == secret.asset_url {
-                format!("archive {}", html_escape(ts))
+                format!("{} {}", origin_name, html_escape(ts))
             } else {
-                format!("archive {} — {}", html_escape(ts), html_escape(original))
+                format!(
+                    "{} {} — {}",
+                    origin_name,
+                    html_escape(ts),
+                    html_escape(original)
+                )
             }
         } else {
-            html_escape(ORIGIN_LIVE)
+            html_escape(crate::core::model::ORIGIN_LIVE)
         };
         out.push_str(&format!(
             "<tr><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}:{}</td><td>{} — {}</td></tr>",
@@ -343,9 +355,10 @@ fn render_sarif(report: &ScanReport) -> serde_json::Value {
             secret.origin,
             secret.validation_status
         );
-        if secret.origin == ORIGIN_ARCHIVE {
+        if is_historical_origin(&secret.origin) {
             message.push_str(&format!(
-                " (archived {} — {})",
+                " (captured {} {} — {})",
+                secret.origin,
                 secret.archive_timestamp.as_deref().unwrap_or("?"),
                 secret.original_url.as_deref().unwrap_or("")
             ));
@@ -447,9 +460,9 @@ pub fn write_text(path: &Path, content: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::core::model::{
-        Asset, AssetKind, EXPOSURE_CLASSES, EXPOSURE_UNKNOWN, Endpoint, Finding, ORIGINS,
-        ScanRecord, ScanStatus, ScanSummary, SecretFinding, VALIDATION_NOT_CHECKED,
-        VALIDATION_SKIPPED_CLIENT_SAFE, VALIDATION_STATUSES, Verification,
+        Asset, AssetKind, EXPOSURE_CLASSES, EXPOSURE_UNKNOWN, Endpoint, Finding, ORIGIN_ARCHIVE,
+        ORIGIN_LIVE, ORIGINS, ScanRecord, ScanStatus, ScanSummary, SecretFinding,
+        VALIDATION_NOT_CHECKED, VALIDATION_SKIPPED_CLIENT_SAFE, VALIDATION_STATUSES, Verification,
     };
     use chrono::Utc;
 
@@ -722,7 +735,7 @@ mod tests {
             .expect("secret result");
         let msg = secret_result["message"]["text"].as_str().unwrap();
         assert!(msg.contains(&format!("reason{EVIL}")), "reason in message");
-        assert!(msg.contains("archived 20240101"));
+        assert!(msg.contains("captured archive 20240101"));
         assert!(msg.contains("https://orig.test/"));
     }
 
@@ -766,6 +779,8 @@ mod tests {
             vec![
                 "live".to_string(),
                 "archive".to_string(),
+                "arquivo".to_string(),
+                "commoncrawl".to_string(),
                 "<null>".to_string()
             ]
         );
@@ -820,6 +835,13 @@ mod tests {
         assert_eq!(f2.origin.as_deref(), Some(ORIGIN_ARCHIVE));
         assert_eq!(f2.evidence.as_deref(), Some(secret.masked_value.as_str()));
         assert_eq!(f2.confidence, None);
+        // Any other historical origin is preserved the same way.
+        secret.origin = "arquivo".into();
+        let f3 = Finding::from_secret(&secret);
+        assert_eq!(f3.origin.as_deref(), Some("arquivo"));
+        secret.origin = "commoncrawl".into();
+        let f4 = Finding::from_secret(&secret);
+        assert_eq!(f4.origin.as_deref(), Some("commoncrawl"));
     }
 
     #[test]

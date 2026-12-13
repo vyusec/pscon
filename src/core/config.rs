@@ -81,6 +81,12 @@ pub struct ReconConfig {
     pub rate_limit_per_host_ms: u64,
     pub max_redirects: usize,
     pub include_third_party: bool,
+    /// Opt-in: also hunt historical JS served for this target on arquivo.pt.
+    /// Off by default because it costs extra requests and third-party bandwidth.
+    pub arquivo_enabled: bool,
+    /// Opt-in: also hunt historical JS served for this target on Common Crawl.
+    /// Off by default because it costs extra requests and third-party bandwidth.
+    pub commoncrawl_enabled: bool,
     /// Opt-in: also hunt historical JS served for this target on web.archive.org.
     /// Off by default because it costs extra requests and third-party bandwidth.
     pub archive_enabled: bool,
@@ -108,6 +114,8 @@ impl Default for ReconConfig {
             rate_limit_per_host_ms: 120,
             max_redirects: 5,
             include_third_party: false,
+            arquivo_enabled: false,
+            commoncrawl_enabled: false,
             archive_enabled: false,
             archive_max_snapshots: 25,
             archive_from_year: 0,

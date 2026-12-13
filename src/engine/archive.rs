@@ -1,10 +1,11 @@
 //! Wayback Machine (web.archive.org) hunting for historical JavaScript.
 //!
-//! Opt-in (`--archive` / `recon.archive_enabled`). For the scan target's
-//! host (and subdomains) we query the CDX API for captures of `.js` URLs,
-//! dedupe by content digest, then fetch the newest snapshot per unique
-//! file through the `if_` replay modifier (original bytes, no Wayback
-//! rewrite banner) and run the same secret+PII hunters over it.
+//! One of the `engine::sources` historical providers (the `archive`
+//! source). Opt-in (`--archive` / `recon.archive_enabled`). For the scan
+//! target's host (and subdomains) we query the CDX API for captures of
+//! `.js` URLs, dedupe by content digest, then fetch the newest snapshot
+//! per unique file through the `if_` replay modifier (original bytes, no
+//! Wayback rewrite banner) and run the same secret+PII hunters over it.
 //!
 //! Discovery runs as two query shapes per two-year window (newest first),
 //! without server-side `collapse` (which keeps the *oldest* capture per
@@ -19,6 +20,17 @@
 //! hunted while still allowing the archive host itself. The client never
 //! follows a redirect off `web.archive.org`, and refuses to hunt partial
 //! (size-capped) bodies.
+//!
+//! The `HistoricalSource` impl adapts `ArchiveClient` onto the shared
+//! source trait; the inherent `discover_js`/`fetch_snapshot` API is kept
+//! (internal fetch paths still use it via one bridge helper).
+//!
+//! Helpers shared with the other historical-source providers live here
+//! and are `pub(crate)`: host normalization, timestamp validation,
+//! JS-extension and tree checks, original-URL canonicalization (userinfo
+//! stripping included), and the retry/backoff policy constants. New
+//! providers should reuse them instead of duplicating subtly different
+//! copies.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -34,12 +46,12 @@ pub const ARCHIVE_HOST: &str = "web.archive.org";
 
 /// Max redirects followed per archive fetch. Every hop is re-validated to
 /// stay on `web.archive.org` over HTTPS (see `get_final`).
-const MAX_REDIRECTS: usize = 5;
+pub(crate) const MAX_REDIRECTS: usize = 5;
 /// Rows requested per CDX window/shape. A full page means the window may
 /// be truncated server-side, so completeness is only claimed below it.
 const CDX_LIMIT: usize = 2000;
 /// Bounded attempts per CDX window request before the window is failed.
-const CDX_MAX_ATTEMPTS: u32 = 3;
+pub(crate) const CDX_MAX_ATTEMPTS: u32 = 3;
 /// Per-request timeout for CDX calls (applied per redirect hop). CDX is
 /// slow even when healthy; this is intentionally generous.
 const CDX_TIMEOUT: Duration = Duration::from_secs(120);
@@ -50,11 +62,11 @@ const CDX_EARLY_STOP_ROWS: usize = 3000;
 /// Even-year boundaries used to split the queried range into two-year
 /// windows (newest first). Smaller windows keep busy hosts under the CDX
 /// row limit instead of silently losing the tail of an oversized page.
-const WINDOW_BOUNDARIES: &[u32] = &[
+pub(crate) const WINDOW_BOUNDARIES: &[u32] = &[
     2026, 2024, 2022, 2020, 2018, 2016, 2014, 2012, 2010, 2008, 2006, 2004, 2002, 2000, 1998,
 ];
 /// Oldest capture year queried when the config leaves `from_year` unset (0).
-const DEFAULT_FROM_YEAR: u32 = 1996;
+pub(crate) const DEFAULT_FROM_YEAR: u32 = 1996;
 
 #[derive(Debug, Clone)]
 pub struct ArchivedSnapshot {
@@ -102,10 +114,10 @@ enum CdxShape {
 
 /// Response body read under the size cap. `truncated` means the body was
 /// larger than the cap and only a prefix was kept.
-struct CappedBody {
-    status: u16,
-    body: Vec<u8>,
-    truncated: bool,
+pub(crate) struct CappedBody {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
 /// Client for archive.org that intentionally bypasses target scope.
@@ -143,7 +155,11 @@ impl ArchiveClient {
     /// The initial URL and every redirect target must be HTTPS URLs on
     /// `web.archive.org`; anything else is refused before it is requested.
     /// Returns the final URL actually fetched plus the capped body.
-    async fn get_final(&self, url: &Url, timeout: Option<Duration>) -> Result<(Url, CappedBody)> {
+    pub(crate) async fn get_final(
+        &self,
+        url: &Url,
+        timeout: Option<Duration>,
+    ) -> Result<(Url, CappedBody)> {
         if !is_archive_url(url) {
             bail!("refusing non-archive URL: {url}");
         }
@@ -189,7 +205,7 @@ impl ArchiveClient {
     /// cap is cut at the cap and flagged `truncated` — callers must decide
     /// explicitly what that means (replay bodies are refused outright;
     /// CDX bodies mark their window incomplete). Never hunts silently.
-    async fn read_capped(&self, resp: reqwest::Response) -> Result<CappedBody> {
+    pub(crate) async fn read_capped(&self, resp: reqwest::Response) -> Result<CappedBody> {
         let status = resp.status().as_u16();
         let mut stream = resp.bytes_stream();
         let mut out = Vec::new();
@@ -417,13 +433,13 @@ impl ArchiveClient {
 /// Lowercase a host and strip trailing dots (`EXAMPLE.com.` → `example.com`).
 /// Ports and userinfo are not part of `Url::host_str`, so callers comparing
 /// hosts never see them.
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// True only for HTTPS URLs whose host is exactly `web.archive.org`
 /// (case- and trailing-dot-insensitive).
-fn is_archive_url(url: &Url) -> bool {
+pub(crate) fn is_archive_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url
             .host_str()
@@ -432,7 +448,7 @@ fn is_archive_url(url: &Url) -> bool {
 
 /// True when `original`'s host equals `host` or is a subdomain of it.
 /// `host` is normalized first, so callers may pass any casing.
-fn host_belongs(original: &str, host: &str) -> bool {
+pub(crate) fn host_belongs(original: &str, host: &str) -> bool {
     let Ok(u) = Url::parse(original) else {
         return false;
     };
@@ -446,7 +462,7 @@ fn host_belongs(original: &str, host: &str) -> bool {
 
 /// The CDX prefix-query base for a host: `www.` stripped (CDX prefix
 /// matching canonicalizes, so the apex prefix also returns `www.` rows).
-fn cdx_base_host(host: &str) -> String {
+pub(crate) fn cdx_base_host(host: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
@@ -454,7 +470,7 @@ fn cdx_base_host(host: &str) -> String {
 /// Returns the trimmed timestamp, or `None` if it is not a plausible
 /// 14-digit capture time. (Per-month day counts are not checked; the
 /// timestamp is only ever compared lexicographically and echoed back.)
-fn normalize_timestamp(ts: &str) -> Option<String> {
+pub(crate) fn normalize_timestamp(ts: &str) -> Option<String> {
     let ts = ts.trim();
     if ts.len() != 14 || !ts.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -476,14 +492,14 @@ fn normalize_timestamp(ts: &str) -> Option<String> {
 }
 
 /// Current UTC year, for `to_year = 0` ("up to now") configs.
-fn current_year() -> u32 {
+pub(crate) fn current_year() -> u32 {
     u32::try_from(chrono::Utc::now().year()).unwrap_or(1970)
 }
 
 /// Split `from_year..=to_year` into two-year windows, newest first, aligned
 /// to [`WINDOW_BOUNDARIES`]. Adjacent windows tile the range exactly.
 /// Returns an empty vec when `from_year > to_year`.
-fn year_windows(from_year: u32, to_year: u32) -> Vec<(u32, u32)> {
+pub(crate) fn year_windows(from_year: u32, to_year: u32) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut end = to_year;
     loop {
@@ -549,12 +565,12 @@ fn classify_cdx(status: u16, body: &[u8]) -> CdxOutcome {
 
 /// True for HTTP statuses worth retrying after a pause: request timeout,
 /// too-early / too-many-requests, and server/gateway errors.
-fn is_retryable_status(status: u16) -> bool {
+pub(crate) fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
 }
 
 /// Backoff before the next CDX attempt: 3s, 6s, 12s, capped at 24s.
-fn cdx_backoff(attempt: u32) -> Duration {
+pub(crate) fn cdx_backoff(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(3);
     Duration::from_secs(3 * 2u64.pow(shift))
 }
@@ -606,7 +622,7 @@ fn looks_like_interstitial(text: &str) -> bool {
 /// fragment is removed (fragments are never sent to a server, and in a
 /// replay URL `#` would silently truncate the archived URL), as is any
 /// userinfo.
-fn canonicalize_original(raw: &str) -> Option<String> {
+pub(crate) fn canonicalize_original(raw: &str) -> Option<String> {
     let mut u = Url::parse(raw).ok()?;
     if !matches!(u.scheme(), "http" | "https") {
         return None;
@@ -636,7 +652,7 @@ pub fn replay_url(timestamp: &str, original: &str) -> String {
     format!("https://web.archive.org/web/{timestamp}if_/{original}")
 }
 
-fn js_extension(original: &str) -> bool {
+pub(crate) fn js_extension(original: &str) -> bool {
     let path_end = original.find(['?', '#']).unwrap_or(original.len());
     let lower = original[..path_end].to_ascii_lowercase();
     lower.ends_with(".js")
@@ -645,7 +661,7 @@ fn js_extension(original: &str) -> bool {
         || lower.ends_with(".jsx")
 }
 
-fn is_status_200(statuscode: &str) -> bool {
+pub(crate) fn is_status_200(statuscode: &str) -> bool {
     statuscode.trim() == "200"
 }
 

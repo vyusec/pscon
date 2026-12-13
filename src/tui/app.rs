@@ -108,8 +108,8 @@ pub(super) enum Modal {
 }
 pub(super) struct Form {
     pub fields: [Input; 4],
-    /// [verify, decisions, notify, archive, scan_pii, verify_secrets]
-    pub toggles: [bool; 6],
+    /// [verify, decisions, notify, archive, arquivo, commoncrawl, scan_pii, verify_secrets]
+    pub toggles: [bool; 8],
     pub focus: usize,
     pub errors: [String; 4],
 }
@@ -127,6 +127,8 @@ impl Form {
                 options.decisions,
                 options.notify,
                 options.archive_enabled,
+                options.arquivo_enabled,
+                options.commoncrawl_enabled,
                 options.scan_pii,
                 options.verify_secrets,
             ],
@@ -135,7 +137,7 @@ impl Form {
         }
     }
     /// Apply this form's toggles onto `options`. Order is
-    /// `[verify, decisions, notify, archive, scan_pii, verify_secrets]`
+    /// `[verify, decisions, notify, archive, arquivo, commoncrawl, scan_pii, verify_secrets]`
     /// — the same order `Form::new` reads them — so reopening the form
     /// after a submit shows exactly what the last scan used.
     pub fn apply_toggles(&self, options: &mut ScanOptions) {
@@ -144,6 +146,8 @@ impl Form {
             options.decisions,
             options.notify,
             options.archive_enabled,
+            options.arquivo_enabled,
+            options.commoncrawl_enabled,
             options.scan_pii,
             options.verify_secrets,
         ] = self.toggles;
@@ -516,10 +520,14 @@ impl App {
                 .secrets
                 .iter()
                 .map(|s| {
-                    let origin = if s.origin == "archive" {
-                        format!("archive:{}", s.archive_timestamp.as_deref().unwrap_or("?"))
-                    } else {
+                    let origin = if s.origin == "live" {
                         "live".into()
+                    } else {
+                        format!(
+                            "{}:{}",
+                            s.origin,
+                            s.archive_timestamp.as_deref().unwrap_or("?")
+                        )
                     };
                     Record::new(
                         s.id,
@@ -688,14 +696,15 @@ impl App {
             }),
             Screen::Secrets => self.secrets.iter().find(|s| s.id == id).map(|s| {
                 // Render only the stored masked value; omit source context which can contain credentials.
-                let origin_line = if s.origin == "archive" {
+                let origin_line = if s.origin == "live" {
+                    "Origin: live\n".into()
+                } else {
                     format!(
-                        "Origin: archive @ {}\nOriginal URL: {}\n",
+                        "Origin: {} @ {}\nOriginal URL: {}\n",
+                        s.origin,
                         s.archive_timestamp.as_deref().unwrap_or("?"),
                         s.original_url.as_deref().unwrap_or(s.asset_url.as_str())
                     )
-                } else {
-                    "Origin: live\n".into()
                 };
                 format!("Rule: {}\nProvider: {}\nSeverity: {}\nRisk: {:.2}\nValue: {}\nLocation: {}:{}:{}\nDescription: {}\nValidated: {:?} ({})\n{}Exposure class: {} — {}\nValidation: {} {}\nIs real: {:?}\nEntropy: {:.2}\n\nSource context is omitted to preserve secret masking.",
                     s.rule_id, s.provider, s.severity, s.risk, s.masked_value, s.asset_url, s.line, s.column, s.description, s.validated, s.validation_status, origin_line, s.exposure_class, s.exposure_reason, s.validation_status, s.validation_detail, s.is_real, s.entropy)
@@ -772,16 +781,16 @@ impl App {
             Modal::Form(form) => {
                 match key.code {
                     KeyCode::Esc => self.modal = Modal::None,
-                    KeyCode::Tab => form.focus = (form.focus + 1) % 11,
-                    KeyCode::BackTab => form.focus = (form.focus + 10) % 11,
+                    KeyCode::Tab => form.focus = (form.focus + 1) % 13,
+                    KeyCode::BackTab => form.focus = (form.focus + 12) % 13,
                     KeyCode::Char(' ') | KeyCode::Enter
-                        if (4..10).contains(&form.focus)
+                        if (4..12).contains(&form.focus)
                             && !key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
                         form.toggles[form.focus - 4] ^= true
                     }
                     KeyCode::Enter
-                        if form.focus == 10 || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        if form.focus == 12 || key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
                         if form.validate() {
                             self.target = Url::parse(form.fields[0].text.trim()).ok();
@@ -794,7 +803,7 @@ impl App {
                             form.focus = form.errors.iter().position(|s| !s.is_empty()).unwrap();
                         }
                     }
-                    KeyCode::Enter => form.focus = (form.focus + 1) % 11,
+                    KeyCode::Enter => form.focus = (form.focus + 1) % 13,
                     _ if form.focus < 4 => {
                         form.fields[form.focus].key(key);
                         form.validate();
