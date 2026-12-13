@@ -402,6 +402,7 @@ fn window_bounds(from_year: u32, to_year: u32) -> (String, String) {
 
 /// Build one Arquivo CDX search URL for `base` (www-stripped host)
 /// against the production endpoint.
+#[cfg(test)]
 fn build_cdx_url(base: &str, shape: CdxShape, from: &str, to: &str) -> Url {
     let prod = Url::parse("https://arquivo.pt").expect("static arquivo base must parse");
     build_cdx_url_at_base(&prod, base, shape, from, to)
@@ -449,6 +450,7 @@ fn replay_at_base(api_base: &Url, timestamp: &str, original: &str) -> String {
 
 /// True only for HTTPS URLs whose host is exactly `arquivo.pt`
 /// (case- and trailing-dot-insensitive).
+#[cfg(test)]
 fn is_arquivo_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url

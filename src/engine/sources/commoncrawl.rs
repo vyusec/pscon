@@ -82,7 +82,6 @@ const EARLY_STOP_ROWS: usize = 3000;
 /// Oldest capture year queried when the config leaves `from_year`
 /// unset (0).
 const DEFAULT_FROM_YEAR: u32 = 1996;
-/// Collections endpoint (`collinfo.json`).
 
 /// One collection from `collinfo.json` (newest first). Only the
 /// fields discovery needs are kept.
@@ -609,6 +608,7 @@ fn normalize_host(host: &str) -> String {
 
 /// True only for HTTPS URLs on one of the pinned Common Crawl hosts
 /// (case- and trailing-dot-insensitive).
+#[cfg(test)]
 fn is_cc_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url
@@ -734,6 +734,7 @@ fn classify_index(status: u16, body: &[u8]) -> IndexOutcome {
 /// id comes from the (trusted-shape) collection list, but it is
 /// still percent-encoded into the path segment so a poisoned list
 /// entry cannot walk the URL off the index host.
+#[cfg(test)]
 fn build_index_url(collection_id: &str, base: &str, shape: IndexShape) -> Url {
     let prod =
         Url::parse("https://index.commoncrawl.org").expect("static CC index base must parse");
@@ -1035,6 +1036,7 @@ fn validate_filename(filename: &str) -> Result<String> {
 /// Data URL for a validated WARC filename on the pinned data host.
 /// Each path segment is percent-encoded so no segment can reshape
 /// the URL.
+#[cfg(test)]
 fn data_url(filename: &str) -> Result<Url> {
     let prod = Url::parse("https://data.commoncrawl.org").expect("static CC data base must parse");
     data_url_at_base(&prod, filename)
