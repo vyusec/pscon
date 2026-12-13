@@ -215,16 +215,134 @@ pub struct SecretFinding {
     pub validation_detail: String,
 }
 
+/// Canonical `origin` values: `live` for a current file, `archive` for a
+/// Wayback snapshot. Must stay in sync with `schemas/*.json` (pinned by a
+/// test in `engine::report`).
+pub const ORIGIN_LIVE: &str = "live";
+pub const ORIGIN_ARCHIVE: &str = "archive";
+pub const ORIGINS: [&str; 2] = [ORIGIN_LIVE, ORIGIN_ARCHIVE];
+
+/// Canonical exposure classes emitted by the offline verifier
+/// (`engine::verifier::CLASS_*`). Must stay in sync with the JSON schemas.
+pub const EXPOSURE_CLIENT_SAFE: &str = "client_safe";
+pub const EXPOSURE_PUBLIC_IDENTIFIER: &str = "public_identifier";
+pub const EXPOSURE_LIVE_CREDENTIAL: &str = "live_credential";
+pub const EXPOSURE_LIKELY_CREDENTIAL: &str = "likely_credential";
+pub const EXPOSURE_SESSION_TOKEN: &str = "session_token";
+pub const EXPOSURE_JWT: &str = "jwt";
+pub const EXPOSURE_PII: &str = "pii";
+pub const EXPOSURE_PLACEHOLDER: &str = "placeholder";
+pub const EXPOSURE_UNKNOWN: &str = "unknown";
+pub const EXPOSURE_CLASSES: [&str; 9] = [
+    EXPOSURE_CLIENT_SAFE,
+    EXPOSURE_PUBLIC_IDENTIFIER,
+    EXPOSURE_LIVE_CREDENTIAL,
+    EXPOSURE_LIKELY_CREDENTIAL,
+    EXPOSURE_SESSION_TOKEN,
+    EXPOSURE_JWT,
+    EXPOSURE_PII,
+    EXPOSURE_PLACEHOLDER,
+    EXPOSURE_UNKNOWN,
+];
+
+/// Canonical validation outcomes for a secret finding. Must stay in sync
+/// with the JSON schemas.
+pub const VALIDATION_VALID: &str = "valid";
+pub const VALIDATION_INVALID: &str = "invalid";
+pub const VALIDATION_UNKNOWN: &str = "unknown";
+pub const VALIDATION_NOT_CHECKED: &str = "not_checked";
+pub const VALIDATION_PENDING: &str = "pending";
+pub const VALIDATION_SKIPPED_CLIENT_SAFE: &str = "skipped_client_safe";
+pub const VALIDATION_STATUSES: [&str; 6] = [
+    VALIDATION_VALID,
+    VALIDATION_INVALID,
+    VALIDATION_UNKNOWN,
+    VALIDATION_NOT_CHECKED,
+    VALIDATION_PENDING,
+    VALIDATION_SKIPPED_CLIENT_SAFE,
+];
+
 fn default_origin() -> String {
-    "live".into()
+    ORIGIN_LIVE.into()
 }
 
 fn default_exposure() -> String {
-    "unknown".into()
+    EXPOSURE_UNKNOWN.into()
 }
 
 fn default_validation_status() -> String {
-    "not_checked".into()
+    VALIDATION_NOT_CHECKED.into()
+}
+
+/// Unified per-item export shape (see `schemas/finding.v1.json`): one
+/// finding per secret/endpoint/asset/verification so external consumers
+/// don't need a kind-specific shape per record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: Uuid,
+    /// `secret` / `endpoint` / `asset` / `verification`.
+    pub kind: String,
+    pub risk: f32,
+    pub title: String,
+    pub url: Option<String>,
+    /// Masked evidence only — never a raw secret value.
+    pub evidence: Option<String>,
+    pub provider: Option<String>,
+    pub confidence: Option<f32>,
+    pub origin: Option<String>,
+    pub exposure_class: Option<String>,
+    pub validation_status: Option<String>,
+}
+
+impl Finding {
+    /// Project a stored secret finding into the unified v1 shape.
+    ///
+    /// `url` decision: prefer `original_url` (the pre-archive URL) and fall
+    /// back to `asset_url`. For archive findings `asset_url` already
+    /// carries the original URL (see `engine::scan`), so this agrees with
+    /// the Location/URI used in the markdown/HTML/SARIF reports and with
+    /// the TUI's original-URL display. The Wayback *replay* URL
+    /// (`web.archive.org/web/<ts>id_/...`) is never stored or emitted.
+    ///
+    /// `risk` is clamped to `0.0..=1.0` (non-finite becomes `0.0`) so the
+    /// projection always satisfies `finding.v1.json`. `evidence` is the
+    /// masked value, never raw. `confidence` is `None`: `SecretFinding`
+    /// carries no calibrated confidence (its `risk` is the score).
+    /// Unknown enum strings are dropped to `None` rather than emitted, so
+    /// the projection never violates the v1 schema enums.
+    pub fn from_secret(secret: &SecretFinding) -> Self {
+        let risk = if secret.risk.is_finite() {
+            secret.risk.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let url = match &secret.original_url {
+            Some(u) if !u.is_empty() => Some(u.clone()),
+            _ => (!secret.asset_url.is_empty()).then(|| secret.asset_url.clone()),
+        };
+        let origin = if secret.origin == ORIGIN_ARCHIVE {
+            Some(ORIGIN_ARCHIVE.to_string())
+        } else {
+            Some(ORIGIN_LIVE.to_string())
+        };
+        Self {
+            id: secret.id,
+            kind: "secret".to_string(),
+            risk,
+            title: secret.description.clone(),
+            url,
+            evidence: (!secret.masked_value.is_empty()).then(|| secret.masked_value.clone()),
+            provider: (!secret.provider.is_empty()).then(|| secret.provider.clone()),
+            confidence: None,
+            origin,
+            exposure_class: EXPOSURE_CLASSES
+                .contains(&secret.exposure_class.as_str())
+                .then(|| secret.exposure_class.clone()),
+            validation_status: VALIDATION_STATUSES
+                .contains(&secret.validation_status.as_str())
+                .then(|| secret.validation_status.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

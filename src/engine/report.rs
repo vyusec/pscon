@@ -2,6 +2,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::core::model::{
+    EXPOSURE_CLIENT_SAFE, EXPOSURE_PLACEHOLDER, EXPOSURE_PUBLIC_IDENTIFIER, ORIGIN_ARCHIVE,
+    ORIGIN_LIVE,
+};
 use crate::core::{Config, ScanReport, Store};
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -62,7 +66,11 @@ pub fn write_reports(store: &Store, scan_id: Uuid, config: &Config) -> Result<Pa
 
 fn render_markdown(report: &ScanReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# pscon report — {}", report.scan.target);
+    let _ = writeln!(
+        out,
+        "# pscon report — {}",
+        escape_md_text(&report.scan.target)
+    );
     let _ = writeln!(out);
     let _ = writeln!(out, "- **Scan ID:** `{}`", report.scan.id);
     let _ = writeln!(out, "- **Status:** {}", report.scan.status.as_str());
@@ -85,7 +93,7 @@ fn render_markdown(report: &ScanReport) -> String {
     let _ = writeln!(out, "| Metric | Count |");
     let _ = writeln!(out, "|---|---:|");
     for (key, value) in &report.stats {
-        let _ = writeln!(out, "| {key} | {value} |");
+        let _ = writeln!(out, "| {} | {} |", escape_md(key), value);
     }
     let _ = writeln!(out);
 
@@ -112,14 +120,14 @@ fn render_markdown(report: &ScanReport) -> String {
             out,
             "| {:.2} | {} | `{}` | {} | {:.2} | {} | {} |",
             ep.priority,
-            ep.method,
-            escape_md(&ep.path_template),
-            ep.role,
+            escape_md(&ep.method),
+            escape_md_code(&ep.path_template),
+            escape_md(&ep.role),
             ep.sensitivity,
             ep.auth_required
                 .map(|v| if v { "yes" } else { "no" })
                 .unwrap_or("?"),
-            verification
+            escape_md(&verification)
         );
     }
     let _ = writeln!(out);
@@ -135,10 +143,10 @@ fn render_markdown(report: &ScanReport) -> String {
         );
         let _ = writeln!(out, "|---:|---|---|---|---|---|---|");
         for secret in report.secrets.iter().take(100) {
-            let origin = if secret.origin == "archive" {
+            let origin = if secret.origin == ORIGIN_ARCHIVE {
                 format!(
                     "archive {}",
-                    secret.archive_timestamp.as_deref().unwrap_or("?")
+                    escape_md(secret.archive_timestamp.as_deref().unwrap_or("?"))
                 )
             } else {
                 "live".into()
@@ -147,11 +155,11 @@ fn render_markdown(report: &ScanReport) -> String {
                 out,
                 "| {:.2} | {} | {} | {} | {} | `{}` | {}:{} |",
                 secret.risk,
-                secret.rule_id,
-                secret.provider,
-                secret.exposure_class,
+                escape_md(&secret.rule_id),
+                escape_md(&secret.provider),
+                escape_md(&secret.exposure_class),
                 origin,
-                escape_md(&secret.masked_value),
+                escape_md_code(&secret.masked_value),
                 escape_md(&secret.asset_url),
                 secret.line
             );
@@ -165,7 +173,7 @@ fn render_markdown(report: &ScanReport) -> String {
         let _ = writeln!(out, "### Verification");
         let _ = writeln!(out);
         for (status, count) in &verdicts {
-            let _ = writeln!(out, "- **{status}:** {count}");
+            let _ = writeln!(out, "- **{}:** {}", escape_md(status), count);
         }
         let _ = writeln!(out);
         let _ = writeln!(
@@ -187,7 +195,7 @@ fn render_markdown(report: &ScanReport) -> String {
         let _ = writeln!(out, "No decision-model calls were made (heuristics only).");
     } else {
         for (provider, count) in providers {
-            let _ = writeln!(out, "- **{provider}:** {count} decisions");
+            let _ = writeln!(out, "- **{}:** {} decisions", escape_md(&provider), count);
         }
     }
     let _ = writeln!(out);
@@ -204,7 +212,7 @@ fn render_markdown(report: &ScanReport) -> String {
         let _ = writeln!(out, "No active verification was performed.");
     } else {
         for (class, count) in classes {
-            let _ = writeln!(out, "- **{class}:** {count}");
+            let _ = writeln!(out, "- **{}:** {}", escape_md(&class), count);
         }
     }
     let _ = writeln!(out);
@@ -216,7 +224,7 @@ fn render_markdown(report: &ScanReport) -> String {
         *kinds.entry(asset.kind.as_str().to_string()).or_default() += 1;
     }
     for (kind, count) in kinds {
-        let _ = writeln!(out, "- **{kind}:** {count}");
+        let _ = writeln!(out, "- **{}:** {}", escape_md(&kind), count);
     }
     let _ = writeln!(out);
 
@@ -262,36 +270,58 @@ fn render_html(report: &ScanReport) -> String {
             ep.sensitivity
         ));
     }
-    out.push_str("<h2>Secrets &amp; PII</h2><table><tr><th>Risk</th><th>Rule</th><th>Class</th><th>Origin</th><th>Masked value</th><th>Location</th></tr>");
+    out.push_str("<h2>Secrets &amp; PII</h2><table><tr><th>Risk</th><th>Rule</th><th>Provider</th><th>Class</th><th>Exposure reason</th><th>Origin</th><th>Masked value</th><th>Location</th><th>Validation</th></tr>");
     for secret in &report.secrets {
-        let origin = if secret.origin == "archive" {
-            format!(
-                "archive {}",
-                html_escape(secret.archive_timestamp.as_deref().unwrap_or("?"))
-            )
+        let origin = if secret.origin == ORIGIN_ARCHIVE {
+            let ts = secret.archive_timestamp.as_deref().unwrap_or("?");
+            let original = secret.original_url.as_deref().unwrap_or("");
+            if original.is_empty() || original == secret.asset_url {
+                format!("archive {}", html_escape(ts))
+            } else {
+                format!("archive {} — {}", html_escape(ts), html_escape(original))
+            }
         } else {
-            "live".into()
+            html_escape(ORIGIN_LIVE)
         };
         out.push_str(&format!(
-            "<tr><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}:{}</td></tr>",
+            "<tr><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}:{}</td><td>{} — {}</td></tr>",
             secret.risk,
             html_escape(&secret.rule_id),
+            html_escape(&secret.provider),
             html_escape(&secret.exposure_class),
+            html_escape(&secret.exposure_reason),
             origin,
             html_escape(&secret.masked_value),
             html_escape(&secret.asset_url),
-            secret.line
+            secret.line,
+            html_escape(&secret.validation_status),
+            html_escape(&secret.validation_detail)
         ));
     }
     out.push_str("</table><p>Generated by pscon. Secret values are masked.</p></body></html>");
     out
 }
 
+/// SARIF tool driver name (emitted in `tool.driver.rules[].id`).
+const SARIF_DRIVER: &str = "pscon";
+
 fn render_sarif(report: &ScanReport) -> serde_json::Value {
     let mut results = Vec::new();
+    let mut rule_ids: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+
+    let endpoint_rule = "pscon/high-priority-endpoint".to_string();
     for ep in report.endpoints.iter().filter(|e| e.priority >= 0.8) {
+        rule_ids.entry(endpoint_rule.clone()).or_insert_with(|| {
+            json!({
+                "id": endpoint_rule,
+                "name": "HighPriorityEndpoint",
+                "shortDescription": { "text": "High-priority endpoint discovered in the target's frontend code." },
+                "fullDescription": { "text": "Endpoints scored at or above 0.8 priority during the scan; review for authorization and data-exposure issues." },
+                "defaultConfiguration": { "level": "warning" },
+            })
+        });
         results.push(json!({
-            "ruleId": "pscon/high-priority-endpoint",
+            "ruleId": endpoint_rule,
             "level": "warning",
             "message": { "text": format!("High-priority endpoint: {} {} ({})", ep.method, ep.path_template, ep.role) },
             "locations": [{ "physicalLocation": { "artifactLocation": { "uri": ep.url } } }],
@@ -301,7 +331,7 @@ fn render_sarif(report: &ScanReport) -> serde_json::Value {
         // Client-safe/public placeholders are not SARIF errors: they're
         // expected in browser code. PII and credentials surface as results.
         let level = match secret.exposure_class.as_str() {
-            "client_safe" | "public_identifier" | "placeholder" => "note",
+            EXPOSURE_CLIENT_SAFE | EXPOSURE_PUBLIC_IDENTIFIER | EXPOSURE_PLACEHOLDER => "note",
             _ if secret.risk >= 0.8 || secret.validation_status == "valid" => "error",
             _ => "warning",
         };
@@ -313,38 +343,77 @@ fn render_sarif(report: &ScanReport) -> serde_json::Value {
             secret.origin,
             secret.validation_status
         );
-        if secret.origin == "archive" {
+        if secret.origin == ORIGIN_ARCHIVE {
             message.push_str(&format!(
                 " (archived {} — {})",
                 secret.archive_timestamp.as_deref().unwrap_or("?"),
                 secret.original_url.as_deref().unwrap_or("")
             ));
         }
+        if !secret.exposure_reason.is_empty() {
+            message.push_str(&format!(" — {}", secret.exposure_reason));
+        }
         if !secret.validation_detail.is_empty() {
             message.push_str(&format!(" ({})", secret.validation_detail));
         }
+        let rule_id = format!("pscon/secret/{}", secret.rule_id);
+        rule_ids.entry(rule_id.clone()).or_insert_with(|| {
+            json!({
+                "id": rule_id,
+                "name": secret.rule_id,
+                "shortDescription": { "text": secret.description },
+                "fullDescription": { "text": format!("{} (provider: {})", secret.description, secret.provider) },
+                "defaultConfiguration": { "level": level },
+            })
+        });
+        // SARIF regions are 1-based and consumers reject 0; findings from
+        // the hunters are 1-based, but clamp defensively at the boundary.
+        let start_line = secret.line.max(1);
+        let start_column = secret.column.max(1);
         results.push(json!({
-            "ruleId": format!("pscon/secret/{}", secret.rule_id),
+            "ruleId": rule_id,
             "level": level,
             "message": { "text": message },
             "locations": [{ "physicalLocation": {
                 "artifactLocation": { "uri": secret.asset_url },
-                "region": { "startLine": secret.line, "startColumn": secret.column }
+                "region": { "startLine": start_line, "startColumn": start_column }
             }}],
         }));
     }
+    // Declare every emitted ruleId in `tool.driver.rules`: SARIF consumers
+    // warn on (or drop) results whose ruleId is not declared there.
+    let rules: Vec<serde_json::Value> = rule_ids.into_values().collect();
     json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [{
-            "tool": { "driver": { "name": "pscon", "informationUri": "https://github.com/vyusec/pscon" } },
+            "tool": { "driver": {
+                "name": SARIF_DRIVER,
+                "informationUri": "https://github.com/vyusec/pscon",
+                "rules": rules,
+            } },
             "results": results,
         }]
     })
 }
 
 fn escape_md(value: &str) -> String {
-    value.replace('|', "\\|").replace('\n', " ")
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+}
+
+fn escape_md_code(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+        .replace('`', "'")
+}
+
+fn escape_md_text(value: &str) -> String {
+    value.replace(['\n', '\r'], " ")
 }
 
 fn html_escape(value: &str) -> String {
@@ -353,6 +422,7 @@ fn html_escape(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 pub fn report_path(config: &Config, scan_id: Uuid) -> PathBuf {
@@ -371,4 +441,416 @@ pub fn ensure_report_dir(config: &Config, scan_id: Uuid) -> Result<PathBuf> {
 pub fn write_text(path: &Path, content: &str) -> Result<()> {
     std::fs::write(path, content)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::{
+        Asset, AssetKind, EXPOSURE_CLASSES, EXPOSURE_UNKNOWN, Endpoint, Finding, ORIGINS,
+        ScanRecord, ScanStatus, ScanSummary, SecretFinding, VALIDATION_NOT_CHECKED,
+        VALIDATION_SKIPPED_CLIENT_SAFE, VALIDATION_STATUSES, Verification,
+    };
+    use chrono::Utc;
+
+    /// Hand-check a serialized `ScanReport` against
+    /// `schemas/report.v1.json` (no jsonschema crate in this project):
+    /// required top-level keys present, secret-item enums in vocabulary.
+    fn assert_report_json_valid(v: &serde_json::Value) {
+        let obj = v.as_object().expect("report must be an object");
+        for field in [
+            "schema_version",
+            "scan",
+            "assets",
+            "endpoints",
+            "secrets",
+            "verifications",
+            "decisions",
+            "stats",
+        ] {
+            assert!(obj.contains_key(field), "report missing {field}");
+        }
+        assert_eq!(obj["schema_version"], "1.0");
+        for s in obj["secrets"].as_array().expect("secrets array") {
+            let so = s.as_object().expect("secret object");
+            for field in [
+                "origin",
+                "archive_timestamp",
+                "original_url",
+                "exposure_class",
+                "exposure_reason",
+                "validation_status",
+                "validation_detail",
+            ] {
+                assert!(so.contains_key(field), "secret missing {field}");
+            }
+            assert!(ORIGINS.contains(&so["origin"].as_str().unwrap()));
+            assert!(EXPOSURE_CLASSES.contains(&so["exposure_class"].as_str().unwrap()));
+            assert!(VALIDATION_STATUSES.contains(&so["validation_status"].as_str().unwrap()));
+        }
+    }
+
+    /// Hand-check a serialized `Finding` against `schemas/finding.v1.json`.
+    fn assert_finding_json_valid(v: &serde_json::Value) {
+        let obj = v.as_object().expect("finding must be an object");
+        for field in ["id", "kind", "risk", "title"] {
+            assert!(obj.contains_key(field), "finding missing {field}");
+        }
+        assert!(
+            ["endpoint", "secret", "asset", "verification"]
+                .contains(&obj["kind"].as_str().unwrap())
+        );
+        let risk = obj["risk"].as_f64().expect("risk number");
+        assert!((0.0..=1.0).contains(&risk));
+        if !obj["origin"].is_null() {
+            assert!(ORIGINS.contains(&obj["origin"].as_str().unwrap()));
+        }
+        if !obj["exposure_class"].is_null() {
+            assert!(EXPOSURE_CLASSES.contains(&obj["exposure_class"].as_str().unwrap()));
+        }
+        if !obj["validation_status"].is_null() {
+            assert!(VALIDATION_STATUSES.contains(&obj["validation_status"].as_str().unwrap()));
+        }
+    }
+
+    const EVIL: &str = "a|b`c\nd\r\ne\\f\"g'h<i>&j";
+
+    fn evil_secret(scan_id: Uuid) -> SecretFinding {
+        SecretFinding {
+            id: Uuid::new_v4(),
+            scan_id,
+            asset_url: format!("https://example.test/{EVIL}.js"),
+            line: 0,
+            column: 0,
+            rule_id: format!("rule{EVIL}"),
+            provider: format!("prov{EVIL}"),
+            description: format!("desc{EVIL}"),
+            severity: "high".into(),
+            masked_value: format!("mask{EVIL}"),
+            entropy: 4.0,
+            is_real: Some(true),
+            risk: 0.95,
+            validated: None,
+            context: Some("ctx".into()),
+            discovered_at: Utc::now(),
+            origin: ORIGIN_ARCHIVE.into(),
+            archive_timestamp: Some(format!("20240101{EVIL}")),
+            original_url: Some(format!("https://orig.test/{EVIL}.js")),
+            exposure_class: "live_credential".into(),
+            exposure_reason: format!("reason{EVIL}"),
+            validation_status: "valid".into(),
+            validation_detail: format!("detail{EVIL}"),
+        }
+    }
+
+    fn sample_report(secret: SecretFinding) -> ScanReport {
+        let scan_id = secret.scan_id;
+        let ep_id = Uuid::new_v4();
+        ScanReport {
+            schema_version: "1.0".into(),
+            scan: ScanRecord {
+                id: scan_id,
+                target: format!("https://example.test/{EVIL}"),
+                status: ScanStatus::Completed,
+                started_at: Utc::now(),
+                finished_at: None,
+                summary: ScanSummary::default(),
+            },
+            assets: vec![Asset {
+                id: Uuid::new_v4(),
+                scan_id,
+                url: "https://example.test/app.js".into(),
+                kind: AssetKind::JavaScript,
+                content_type: None,
+                status: Some(200),
+                size: 10,
+                sha256: None,
+                source: None,
+                fetched_at: Utc::now(),
+                origin: ORIGIN_ARCHIVE.into(),
+                archive_timestamp: Some("20240102030405".into()),
+            }],
+            endpoints: vec![Endpoint {
+                id: ep_id,
+                scan_id,
+                method: format!("GET{EVIL}"),
+                url: "https://example.test/api".into(),
+                normalized: "/api".into(),
+                path_template: format!("/api/{EVIL}"),
+                params: vec![],
+                source_asset: None,
+                source_line: None,
+                context: None,
+                role: format!("role{EVIL}"),
+                sensitivity: 0.9,
+                auth_required: Some(true),
+                verify_safe: None,
+                priority: 0.9,
+                confidence: 0.9,
+                provider: "test".into(),
+                discovered_at: Utc::now(),
+            }],
+            secrets: vec![secret],
+            verifications: vec![Verification {
+                id: Uuid::new_v4(),
+                scan_id,
+                endpoint_id: ep_id,
+                method: "GET".into(),
+                status: Some(200),
+                content_type: None,
+                content_length: None,
+                body_hash: None,
+                body_snippet: None,
+                redirects: vec![],
+                duration_ms: 1,
+                error: None,
+                classification: format!("class{EVIL}"),
+                checked_at: Utc::now(),
+            }],
+            decisions: vec![],
+            stats: BTreeMap::from([("assets".to_string(), 1usize)]),
+        }
+    }
+
+    #[test]
+    fn markdown_escapes_pipes_newlines_and_backticks_in_cells() {
+        let report = sample_report(evil_secret(Uuid::new_v4()));
+        let md = render_markdown(&report);
+        // No raw newline from a value survives inside a table row: every
+        // line of the secrets/endpoint tables is a single physical line.
+        for line in md.lines() {
+            assert!(
+                !line.contains("maska|b"),
+                "unescaped pipe in md line: {line}"
+            );
+        }
+        // Backticks inside the inline-code masked-value span are
+        // neutralized (a literal backtick would close the span).
+        let secret_row = md
+            .lines()
+            .find(|l| l.contains("maska\\|b"))
+            .expect("secrets table row");
+        let span_start = secret_row.rfind('`').expect("closing backtick");
+        let open = secret_row[..span_start]
+            .rfind('`')
+            .expect("opening backtick");
+        let code_span = &secret_row[open..span_start];
+        assert!(
+            !code_span.contains("`c"),
+            "unescaped backtick in code span: {secret_row}"
+        );
+        assert!(md.contains("maska\\|b'c d  e\\\\f\"g'h<i>&j"));
+        // Header (target) cannot inject a new heading line.
+        assert!(!md.contains("\ne<"));
+        assert!(md.contains("archive 20240101a"));
+    }
+
+    #[test]
+    fn html_escapes_every_interpolated_field() {
+        let report = sample_report(evil_secret(Uuid::new_v4()));
+        let html = render_html(&report);
+        let raws: Vec<String> = vec![
+            "<i>".into(),
+            "\"g'".into(),
+            format!("rule{EVIL}"),
+            format!("prov{EVIL}"),
+            format!("reason{EVIL}"),
+            format!("https://orig.test/{EVIL}.js"),
+            format!("20240101{EVIL}"),
+            "<script".into(),
+        ];
+        for raw in &raws {
+            assert!(
+                !html.contains(raw.as_str()),
+                "unescaped HTML payload: {raw}"
+            );
+        }
+        assert!(html.contains("&lt;i&gt;"));
+        assert!(html.contains("&quot;g&#39;"));
+        assert!(html.contains("&amp;j"));
+        // New fields reach the page (escaped).
+        assert!(html.contains("Exposure reason"));
+        assert!(html.contains(&html_escape("reason")));
+    }
+
+    #[test]
+    fn sarif_deep_checks_rules_levels_regions_and_messages() {
+        let mut secret = evil_secret(Uuid::new_v4());
+        secret.line = 0;
+        secret.column = 0;
+        let report = sample_report(secret);
+        let sarif = render_sarif(&report);
+        let run = &sarif["runs"][0];
+        assert_eq!(run["tool"]["driver"]["name"], SARIF_DRIVER);
+        let rules = run["tool"]["driver"]["rules"]
+            .as_array()
+            .expect("rules array");
+        let declared: Vec<&str> = rules
+            .iter()
+            .map(|r| r["id"].as_str().expect("rule id"))
+            .collect();
+        let results = run["results"].as_array().expect("results array");
+        assert!(!results.is_empty());
+        for r in results {
+            let rid = r["ruleId"].as_str().unwrap();
+            assert!(declared.contains(&rid), "undeclared ruleId {rid}");
+            assert!(!r["message"]["text"].as_str().unwrap().is_empty());
+            for loc in r["locations"].as_array().unwrap() {
+                if let Some(region) = loc["physicalLocation"]["region"].as_object() {
+                    // SARIF regions are 1-based: never 0.
+                    assert!(
+                        region["startLine"].as_u64().unwrap() >= 1,
+                        "startLine must be >= 1"
+                    );
+                    assert!(region["startColumn"].as_u64().unwrap() >= 1);
+                }
+            }
+        }
+        // client_safe -> note mapping is exercised against the const vocab.
+        let mut cs = evil_secret(Uuid::new_v4());
+        cs.exposure_class = EXPOSURE_CLIENT_SAFE.into();
+        cs.risk = 0.99;
+        let mut cs_report = sample_report(cs);
+        cs_report.endpoints.clear();
+        let cs_sarif = render_sarif(&cs_report);
+        let cs_results = cs_sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(cs_results[0]["level"], "note");
+        // exposure_reason + archived provenance reach the message.
+        let secret_result = results
+            .iter()
+            .find(|r| r["ruleId"].as_str().unwrap().contains("pscon/secret/"))
+            .expect("secret result");
+        let msg = secret_result["message"]["text"].as_str().unwrap();
+        assert!(msg.contains(&format!("reason{EVIL}")), "reason in message");
+        assert!(msg.contains("archived 20240101"));
+        assert!(msg.contains("https://orig.test/"));
+    }
+
+    #[test]
+    fn schemas_match_model_vocabulary() {
+        // Pinning the JSON files to the model consts: if a schema enum
+        // drifts from the code vocabulary, this test fails.
+        let report_schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../schemas/report.v1.json")).unwrap();
+        let finding_schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../schemas/finding.v1.json")).unwrap();
+        let secret_props = &report_schema["properties"]["secrets"]["items"]["properties"];
+        let enum_strs = |v: &serde_json::Value| -> Vec<String> {
+            v["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap_or("<null>").to_string())
+                .collect()
+        };
+        assert_eq!(
+            enum_strs(&secret_props["origin"]),
+            ORIGINS.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            enum_strs(&secret_props["exposure_class"]),
+            EXPOSURE_CLASSES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            enum_strs(&secret_props["validation_status"]),
+            VALIDATION_STATUSES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            enum_strs(&finding_schema["properties"]["origin"]),
+            vec![
+                "live".to_string(),
+                "archive".to_string(),
+                "<null>".to_string()
+            ]
+        );
+        assert!(finding_schema["properties"]["exposure_class"]["enum"].is_array());
+        assert!(finding_schema["properties"]["validation_status"]["enum"].is_array());
+        assert!(secret_props["origin"].is_object());
+        // The pre-fix schema carried the *string* "null" as an origin
+        // enum value, which no Option<String> ever serializes to.
+        let origin_enum = &finding_schema["properties"]["origin"]["enum"];
+        assert!(
+            !origin_enum
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("null")),
+            "string-null origin enum"
+        );
+    }
+
+    #[test]
+    fn serialized_report_and_finding_pass_hand_checks() {
+        let report = sample_report(evil_secret(Uuid::new_v4()));
+        let v = serde_json::to_value(&report).unwrap();
+        assert_report_json_valid(&v);
+        for secret in &report.secrets {
+            let f = Finding::from_secret(secret);
+            assert_finding_json_valid(&serde_json::to_value(&f).unwrap());
+        }
+    }
+
+    #[test]
+    fn finding_from_secret_archive_url_semantics() {
+        // Archive: Finding.url prefers original_url; asset_url (the stored
+        // location used by md/html/SARIF) already carries the original URL
+        // for archive findings (see scan.rs), so they agree. When they
+        // differ, Finding follows original_url by design.
+        let mut secret = evil_secret(Uuid::new_v4());
+        secret.origin = ORIGIN_LIVE.into();
+        secret.asset_url = "https://example.test/app.js".into();
+        secret.original_url = Some("https://example.test/app.js".into());
+        secret.exposure_class = EXPOSURE_UNKNOWN.into();
+        secret.risk = 2.0;
+        let f = Finding::from_secret(&secret);
+        assert_eq!(f.url.as_deref(), Some("https://example.test/app.js"));
+        assert_eq!(f.risk, 1.0, "risk clamped to schema range");
+        assert_eq!(f.origin.as_deref(), Some(ORIGIN_LIVE));
+        // `origin` field on the secret drives the projection, not the URL.
+        secret.origin = ORIGIN_ARCHIVE.into();
+        secret.original_url = Some("https://orig.test/different.js".into());
+        let f2 = Finding::from_secret(&secret);
+        assert_eq!(f2.url.as_deref(), Some("https://orig.test/different.js"));
+        assert_eq!(f2.origin.as_deref(), Some(ORIGIN_ARCHIVE));
+        assert_eq!(f2.evidence.as_deref(), Some(secret.masked_value.as_str()));
+        assert_eq!(f2.confidence, None);
+    }
+
+    #[test]
+    fn finding_from_secret_drops_unknown_enums_and_clamps_risk() {
+        let mut secret = evil_secret(Uuid::new_v4());
+        secret.exposure_class = "bogus_class".into();
+        secret.validation_status = "bogus_status".into();
+        secret.risk = f32::NAN;
+        secret.origin = "weird".into();
+        let f = Finding::from_secret(&secret);
+        assert_eq!(f.exposure_class, None);
+        assert_eq!(f.validation_status, None);
+        assert_eq!(f.risk, 0.0);
+        assert_eq!(f.origin.as_deref(), Some(ORIGIN_LIVE));
+        assert_finding_json_valid(&serde_json::to_value(&f).unwrap());
+    }
+
+    #[test]
+    fn old_defaults_secret_serializes_to_valid_report_item() {
+        // A pre-migration finding (serde defaults) must serialize with
+        // every required report.v1 field and in-vocabulary enums.
+        let mut secret = evil_secret(Uuid::new_v4());
+        secret.origin = ORIGIN_LIVE.into();
+        secret.archive_timestamp = None;
+        secret.original_url = None;
+        secret.exposure_class = EXPOSURE_UNKNOWN.into();
+        secret.exposure_reason = String::new();
+        secret.validation_status = VALIDATION_NOT_CHECKED.into();
+        secret.validation_detail = String::new();
+        let report = sample_report(secret);
+        assert_report_json_valid(&serde_json::to_value(&report).unwrap());
+        let _ = VALIDATION_SKIPPED_CLIENT_SAFE;
+    }
 }
