@@ -1,0 +1,46 @@
+name: Historical source smoke (manual)
+
+# Advisory-only smoke coverage for the live historical-source tests
+# (Wayback / Arquivo.pt / Common Crawl). This workflow is deliberately
+# manual-dispatch-only and is NOT part of the required `CI passed`
+# gate in ci.yml: the providers are third-party services whose
+# availability and rate limits are outside our control, so gating PRs
+# or the beta branch protection check on them would add flakiness
+# noise to every run. Run it manually after source changes land, and
+# before cutting a beta release that includes historical hunting.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  # Enables the env-gated live provider tests (ignored by default).
+  PSCON_LIVE_SOURCE_TESTS: '1'
+
+jobs:
+  source-smoke:
+    name: Source smoke (live, advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Advisory only: a provider outage must never fail a required gate.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key-suffix: source-smoke
+      # Tolerant filter: matches live source tests by name substring so
+      # QA can name them freely (e.g. `live_source_*`). Zero matches is
+      # a pass until the live tests land; failures stay advisory via
+      # continue-on-error above.
+      - name: Live historical-source smoke tests (advisory)
+        run: cargo test --locked -- --ignored source
