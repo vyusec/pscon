@@ -255,12 +255,13 @@ async fn main() -> Result<()> {
             options.unsafe_verify = unsafe_verify;
             options.decisions = !no_decisions;
             options.notify = !no_notify;
-            // --archive / --arquivo / --commoncrawl / --archive-max ENABLE
-            // historical hunting for this scan only. The config's
+            // --archive / --arquivo / --commoncrawl ENABLE historical
+            // hunting for this scan only. The config's
             // archive_max_snapshots is never overwritten unless
             // --archive-max is explicitly given, so a config-disabled cap
             // (e.g. a custom small budget) survives. The cap is SHARED
-            // across every enabled historical source.
+            // across every enabled historical source, and --archive-max
+            // alone enables nothing (it only sizes the budget).
             if archive {
                 options.archive_enabled = true;
             }
@@ -272,7 +273,6 @@ async fn main() -> Result<()> {
             }
             if let Some(value) = archive_max {
                 options.archive_max_snapshots = value;
-                options.archive_enabled = true;
                 options.archive_discovery_size = value.saturating_mul(2).max(value).max(1);
             }
             // --no-pii is an explicit opt-out; without it the config
