@@ -8,6 +8,7 @@ pub mod normalize;
 pub mod parse;
 pub mod report;
 pub mod scan;
+pub mod sources;
 pub mod verifier;
 
 pub use archive::{ArchiveClient, ArchivedSnapshot};
