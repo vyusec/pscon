@@ -468,7 +468,7 @@ pub fn redact_context(context: &str, raw: &str, masked: &str) -> String {
 }
 
 /// [`redact_context`] with a per-scan memoisation cache for the expensive
-/// regex scrub (see [`scrub_context_cached`]). The plain `replace` steps
+/// regex scrub (see `scrub_context_cached`). The plain `replace` steps
 /// run before the cache lookup key is computed, exactly as before.
 pub fn redact_context_cached(
     context: &str,
@@ -644,11 +644,15 @@ mod tests {
             .unwrap();
         assert_eq!(verifier::classify(g).class, verifier::CLASS_CLIENT_SAFE);
 
-        // PII present. NOTE: `jane.doe@fixture-corp.example` (`.example`
-        // TLD) is now correctly filtered as noise by `pii::is_noise_email`
-        // — this fixture previously relied on it being reported as PII.
-        // Real-email PII assertions live in `pii::tests`.
-        for id in ["pii_phone", "pii_credit_card", "pii_private_ip"] {
+        // PII present (fixture email uses a real-looking domain so the
+        // `.example`-TLD noise filter does not drop it; noise-domain
+        // coverage lives in `pii::tests`).
+        for id in [
+            "pii_email",
+            "pii_phone",
+            "pii_credit_card",
+            "pii_private_ip",
+        ] {
             assert!(rules.contains(&id), "missing {id} in {rules:?}");
             let c = found.iter().find(|f| f.rule_id == id).unwrap();
             assert_eq!(verifier::classify(c).class, verifier::CLASS_PII);

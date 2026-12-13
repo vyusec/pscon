@@ -22,7 +22,7 @@
 //! webhook) yields `invalid`. Rate limits (429, GitHub 403 rate-limit
 //! bodies, `Retry-After`), 5xx, timeouts and DNS/network failures all map
 //! to `unknown` — a rate-limited credential must never be sunk as invalid.
-//! The mapping itself is the pure [`verdict_for`] function, unit-tested
+//! The mapping itself is the pure `verdict_for` function, unit-tested
 //! with a table-driven matrix (no network).
 //!
 //! Leak safety: verdict/classification text is built from static strings,

@@ -218,9 +218,9 @@ impl ArchiveClient {
     ///
     /// Two shapes are queried per two-year window, newest window first:
     ///
-    /// - [`CdxShape::Mime`]: server-side `mimetype:.*[Jj]avascript.*`
+    /// - `CdxShape::Mime`: server-side `mimetype:.*[Jj]avascript.*`
     ///   filter — cheap, but misses JS served as e.g. `text/plain`.
-    /// - [`CdxShape::Extension`]: no mimetype filter, larger result set;
+    /// - `CdxShape::Extension`: no mimetype filter, larger result set;
     ///   rows are cut down client-side by extension/mimetype checks.
     ///
     /// Deliberately *no* server-side `collapse=urlkey`: CDX collapse keeps
@@ -228,7 +228,7 @@ impl ArchiveClient {
     /// selection towards ancient captures. Instead the uncollapsed rows
     /// from both shapes are merged and newest-per-URL selection runs
     /// client-side in `select_snapshots`. Descending stops early once the
-    /// newest windows returned [`CDX_EARLY_STOP_ROWS`] raw rows.
+    /// newest windows returned `CDX_EARLY_STOP_ROWS` raw rows.
     ///
     /// Windows that fail or come back truncated are logged and skipped;
     /// if nothing at all was retrieved the error is explicit rather than
