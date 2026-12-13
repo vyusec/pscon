@@ -52,6 +52,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup show
       - name: Refuse empty beta releases
+        id: version
         env:
           BASE_INPUT: ${{ inputs.base }}
         run: |
