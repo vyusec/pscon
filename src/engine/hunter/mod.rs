@@ -118,15 +118,6 @@ mod tests {
         format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO")
     }
 
-    fn fake_aws_key() -> String {
-        format!("AKIA{}", "IOSFODNN7EXAMPLE")
-    }
-
-    fn fake_google_key() -> String {
-        format!("AIza{}", "SyB8xK2mQ9vR4tY7wZ3pL6nB1rT5yU8iO0a")
-    }
-
-
     #[test]
     fn neighbour_fragment_scrubbed_from_context() {
         // Email candidate on line 2; its context window reaches back into

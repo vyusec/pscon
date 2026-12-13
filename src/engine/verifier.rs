@@ -543,11 +543,7 @@ mod tests {
 
     #[test]
     fn stripe_live_is_credential() {
-        let c = classify(&cand(
-            "stripe_secret",
-            &fake_stripe_key(),
-            "",
-        ));
+        let c = classify(&cand("stripe_secret", &fake_stripe_key(), ""));
         assert_eq!(c.class, CLASS_LIVE_CREDENTIAL);
         assert!(c.live_checkable);
     }
