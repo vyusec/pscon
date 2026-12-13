@@ -24,6 +24,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 futures-util = "0.3"
+flate2 = "1"
 hex = "0.4"
 ipnet = "2"
 notify-rust = "4"

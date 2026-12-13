@@ -11,6 +11,7 @@
 //! values must match them exactly.
 
 pub mod arquivo;
+pub mod commoncrawl;
 
 use std::sync::Arc;
 
@@ -57,9 +58,6 @@ pub trait HistoricalSource: Send + Sync {
 /// Build the enabled historical sources for a scan, in dispatch order:
 /// archive (Wayback), arquivo, commoncrawl. A source whose client fails
 /// to build is skipped (warn-logged) rather than failing the scan.
-/// Common Crawl is wired through a stub (`UnavailableCommonCrawl`)
-/// until its provider module lands; swapping in the real client is a
-/// one-line change at the marked site.
 pub fn enabled_sources(
     options: &crate::engine::scan::ScanOptions,
     user_agent: &str,
@@ -84,13 +82,12 @@ pub fn enabled_sources(
         }
     }
     if options.commoncrawl_enabled {
-        // INTEGRATION POINT (Senior B): replace `UnavailableCommonCrawl`
-        // with `commoncrawl::CommonCrawlClient` (and add
-        // `pub mod commoncrawl;` above) once that provider lands. The
-        // constructor is expected to mirror ArquivoClient::new:
-        // (user_agent, timeout_secs, max_body_bytes). The stub fails
-        // discovery explicitly so the scan logs per-source and continues.
-        sources.push(Arc::new(UnavailableCommonCrawl));
+        match commoncrawl::CommonCrawlClient::new(user_agent, timeout_secs, max_body_bytes) {
+            Ok(client) => sources.push(Arc::new(client)),
+            Err(err) => {
+                tracing::warn!(%err, "commoncrawl source unavailable; skipping");
+            }
+        }
     }
     sources
 }
@@ -106,32 +103,6 @@ pub fn enabled_sources_from_config(
         config.general.timeout_secs,
         config.general.max_body_bytes,
     )
-}
-
-/// Placeholder for the Common Crawl provider until its module lands
-/// (see `enabled_sources`). Fails discovery explicitly so the scan
-/// logs per-source and continues instead of silently skipping.
-struct UnavailableCommonCrawl;
-
-#[async_trait::async_trait]
-impl HistoricalSource for UnavailableCommonCrawl {
-    fn name(&self) -> &'static str {
-        crate::core::model::ORIGIN_COMMONCRAWL
-    }
-
-    async fn discover_js(
-        &self,
-        _target: &Url,
-        _max_snapshots: usize,
-        _from_year: u32,
-        _to_year: u32,
-    ) -> Result<Vec<SourceSnapshot>> {
-        anyhow::bail!("commoncrawl source is not available in this build")
-    }
-
-    async fn fetch_text(&self, _snap: &SourceSnapshot) -> Result<String> {
-        anyhow::bail!("commoncrawl source is not available in this build")
-    }
 }
 
 #[async_trait::async_trait]
