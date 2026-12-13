@@ -12,9 +12,26 @@
     "url": { "type": ["string", "null"] },
     "evidence": { "type": ["string", "null"] },
     "provider": { "type": ["string", "null"] },
-    "confidence": { "type": ["number", "null"] },
-    "origin": { "enum": ["live", "archive", "null"] },
-    "exposure_class": { "type": ["string", "null"] },
-    "validation_status": { "type": ["string", "null"] }
+    "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "origin": { "enum": ["live", "archive", null] },
+    "exposure_class": {
+      "type": ["string", "null"],
+      "enum": [
+        "client_safe",
+        "public_identifier",
+        "live_credential",
+        "likely_credential",
+        "session_token",
+        "jwt",
+        "pii",
+        "placeholder",
+        "unknown",
+        null
+      ]
+    },
+    "validation_status": {
+      "type": ["string", "null"],
+      "enum": ["valid", "invalid", "unknown", "not_checked", "pending", "skipped_client_safe", null]
+    }
   }
 }

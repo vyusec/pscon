@@ -13,6 +13,15 @@
       "type": "array",
       "items": {
         "type": "object",
+        "required": [
+          "origin",
+          "archive_timestamp",
+          "original_url",
+          "exposure_class",
+          "exposure_reason",
+          "validation_status",
+          "validation_detail"
+        ],
         "properties": {
           "origin": { "enum": ["live", "archive"] },
           "archive_timestamp": { "type": ["string", "null"] },
