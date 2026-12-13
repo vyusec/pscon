@@ -1,0 +1,143 @@
+name: Run beta release
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Stable version this beta is a preview of (kept numeric; the crate version on beta stays stable, only the tag carries -beta.N)
+        required: true
+        default: next-minor
+        type: choice
+        options: [next-minor, next-patch, next-major]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-release-management
+  cancel-in-progress: false
+
+jobs:
+  # Beta releases are cut only from the beta branch; main's stable flow is
+  # untouched. A beta tag (vX.Y.Z-beta.N) creates a GitHub *prerelease* with
+  # the CLI bundle — it never publishes to crates.io and never becomes
+  # GitHub's "latest" release.
+  guard:
+    name: Require beta branch
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Beta releases are only cut from beta
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/beta ]; then
+            echo "::error::Beta releases can only be run from beta (got $GITHUB_REF)."
+            exit 1
+          fi
+
+  verify:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+
+  tag:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+      - name: Refuse empty beta releases
+        env:
+          BASE_INPUT: ${{ inputs.base }}
+        run: |
+          # The beta base is the next stable version above the latest stable
+          # tag; the counter N counts existing -beta.N tags for that base.
+          latest_stable="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+          if [ -z "$latest_stable" ]; then
+            echo "::error::No stable release tag found; cut a stable release from main first."
+            exit 1
+          fi
+          core="${latest_stable#v}"
+          IFS=. read -r major minor patch <<< "$core"
+          case "$BASE_INPUT" in
+            next-major) major=$((major + 1)); minor=0; patch=0 ;;
+            next-minor) minor=$((minor + 1)); patch=0 ;;
+            next-patch) patch=$((patch + 1)) ;;
+          esac
+          base="v$major.$minor.$patch"
+          count="$(git tag --list "${base}-beta.*" | grep -Ec "^${base}-beta\.[0-9]+$" || true)"
+          n=$((count + 1))
+          tag="$base-beta.$n"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "Beta tag: $tag (from latest stable $latest_stable)"
+          # Require at least one commit since the newest prior beta tag for
+          # this base (or since the stable tag) so empty betas are refused.
+          previous="$(git tag --list "${base}-beta.*" --sort=-v:refname | grep -E "^${base}-beta\.[0-9]+$" | head -n1 || true)"
+          previous="${previous:-$latest_stable}"
+          commits="$(git rev-list --count "$previous"..HEAD)"
+          echo "Commits since $previous: $commits"
+          if [ "$commits" = 0 ]; then
+            echo "::error::No commits on beta since $previous; nothing new to beta-release."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists; beta versions are never reused."
+            exit 1
+          fi
+      - name: Tag the beta commit
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$RELEASE_TAG" -m "Beta release $RELEASE_TAG" HEAD
+          git push origin "refs/tags/$RELEASE_TAG"
+
+  publish:
+    needs: tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify beta tag shape and ancestry
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          git show-ref --verify "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          git merge-base --is-ancestor HEAD origin/beta
+          # Crate/changelog versions stay on the stable scheme on beta.
+          python3 scripts/check-release.py
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key-suffix: beta
+      - name: Build the CLI beta bundle
+        run: |
+          # Label assets with the beta tag (pscon-0.2.0-beta.1-…) so they
+          # never collide with the stable release's asset names. (Shell
+          # expansion must happen here; env: values are not expanded.)
+          export PSCON_PACKAGE_VERSION="${RELEASE_TAG#v}"
+          export PSCON_PACKAGE_VERSION="${PSCON_PACKAGE_VERSION%%-beta.*}"
+          export PSCON_PACKAGE_SUFFIX="-beta.${RELEASE_TAG##*-beta.}"
+          ./scripts/package.sh
+      - name: Create the GitHub prerelease and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --prerelease --generate-notes --title "pscon $RELEASE_TAG (beta)"
+          fi
+          python3 scripts/upload-release.py "$RELEASE_TAG" dist/*.tar.gz dist/*.sha256

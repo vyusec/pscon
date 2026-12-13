@@ -4,9 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+VERSION="${PSCON_PACKAGE_VERSION:-$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)}"
+# Optional suffix (e.g. "-0.2.0-beta.1") for beta bundles; unset for stable.
+SUFFIX="${PSCON_PACKAGE_SUFFIX:-}"
 TARGET="$(rustc -vV | sed -n 's/^host: //p')"
-NAME="pscon-${VERSION}-${TARGET}"
+NAME="pscon-${VERSION}${SUFFIX}-${TARGET}"
 DIST="$ROOT/dist"
 STAGE="$DIST/$NAME"
 
