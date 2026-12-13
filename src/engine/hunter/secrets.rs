@@ -347,6 +347,9 @@ static RULES: Lazy<Vec<SecretRule>> = Lazy::new(|| {
 pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
     let mut out = Vec::new();
     let mut seen: HashMap<(String, String), bool> = HashMap::new();
+    // Per-scan memo for the regex-heavy context scrub (pure function of the
+    // post-replace context string; see `scrub_context_cached`).
+    let mut scrub_cache: Option<HashMap<String, String>> = Some(HashMap::new());
     for rule in RULES.iter() {
         for cap in rule.regex.captures_iter(source) {
             let Some(m) = cap.get(rule.group) else {
@@ -377,7 +380,7 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
                 .trim()
                 .to_string();
             // Redact the raw value from stored context so reports never leak it.
-            let context = redact_context(&raw_context, value, &masked);
+            let context = redact_context_cached(&raw_context, value, &masked, &mut scrub_cache);
             out.push(SecretCandidate {
                 line,
                 column,
@@ -396,7 +399,12 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
     // Drop the generic assignment rule when a specific provider rule
     // already matched the same raw value (avoids double-reporting, e.g.
     // a Google key matched both as `google_api_key` and as a generic
-    // `apiKey:` assignment with conflicting classifications).
+    // `apiKey:` assignment with conflicting classifications). Note the
+    // specific candidate always survives this filter — even when the
+    // verifier later classifies it `placeholder` (e.g. the AWS docs
+    // example key): classification demotes risk but keeps the audit
+    // record, whereas discarding the specific match in favour of the
+    // generic one would lose the provider attribution.
     let specific_values: std::collections::HashSet<String> = out
         .iter()
         .filter(|c| c.rule_id != "generic_secret_assignment")
@@ -405,6 +413,46 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
     out.retain(|c| {
         c.rule_id != "generic_secret_assignment" || !specific_values.contains(c.raw_value.as_str())
     });
+    // Same-raw-value duplicates across *specific* rules (e.g. a JWT hits
+    // both `supabase_anon_key` and `jwt`; an `rk_live_…` key hits both
+    // `stripe_secret` and `stripe_restricted`): keep exactly one, preferring
+    // the most specific rule id. Rule order in `RULES` is registration
+    // order, so earlier = more specific for these overlapping pairs.
+    {
+        let specificity: HashMap<&str, usize> =
+            RULES.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        let mut best_by_raw: HashMap<String, usize> = HashMap::new();
+        for (i, c) in out.iter().enumerate() {
+            if c.rule_id == "generic_secret_assignment" {
+                continue;
+            }
+            let rank = specificity
+                .get(c.rule_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            match best_by_raw.get(&c.raw_value) {
+                Some(&prev) => {
+                    let prev_rank = specificity
+                        .get(out[prev].rule_id.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    if rank < prev_rank {
+                        best_by_raw.insert(c.raw_value.clone(), i);
+                    }
+                }
+                None => {
+                    best_by_raw.insert(c.raw_value.clone(), i);
+                }
+            }
+        }
+        let keep: std::collections::HashSet<usize> = best_by_raw.values().copied().collect();
+        let mut idx = 0usize;
+        out.retain(|c| {
+            let cur = idx;
+            idx += 1;
+            c.rule_id == "generic_secret_assignment" || keep.contains(&cur)
+        });
+    }
     out.sort_by(|a, b| {
         severity_rank(&b.severity)
             .cmp(&severity_rank(&a.severity))
@@ -416,6 +464,18 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
 /// Replace every occurrence of the raw secret (and its URL-safe/escaped
 /// forms) in a context snippet with the masked form.
 pub fn redact_context(context: &str, raw: &str, masked: &str) -> String {
+    redact_context_cached(context, raw, masked, &mut None)
+}
+
+/// [`redact_context`] with a per-scan memoisation cache for the expensive
+/// regex scrub (see [`scrub_context_cached`]). The plain `replace` steps
+/// run before the cache lookup key is computed, exactly as before.
+pub fn redact_context_cached(
+    context: &str,
+    raw: &str,
+    masked: &str,
+    cache: &mut Option<HashMap<String, String>>,
+) -> String {
     if raw.is_empty() || context.is_empty() {
         return context.to_string();
     }
@@ -429,7 +489,7 @@ pub fn redact_context(context: &str, raw: &str, masked: &str) -> String {
     // A neighbouring *different* secret can fall inside this snippet's
     // ±60-char window (e.g. Firebase config line right above a Stripe
     // key). Scrub any remaining secret/PII-shaped substrings.
-    scrub_context(&out)
+    scrub_context_cached(&out, cache)
 }
 
 /// Scrub any secret/PII-shaped substrings from a context snippet,
@@ -437,6 +497,29 @@ pub fn redact_context(context: &str, raw: &str, masked: &str) -> String {
 /// over the snippet, so stored context can never contain a raw
 /// credential or PII value — its own or a neighbour's.
 pub fn scrub_context(context: &str) -> String {
+    scrub_context_cached(context, &mut None)
+}
+
+/// Cache-aware core of [`scrub_context`]: `cache` memoises the scrubbed
+/// result per unique input context within one scan, so a bundle whose
+/// candidates share ±60-char windows (dense minified code) does not rerun
+/// every rule regex for every candidate. The transformation is pure
+/// (same input → same output), so memoisation changes only cost, never
+/// results. `None` disables caching (standalone `scrub_context` calls).
+fn scrub_context_cached(context: &str, cache: &mut Option<HashMap<String, String>>) -> String {
+    if let Some(map) = cache.as_mut()
+        && let Some(hit) = map.get(context)
+    {
+        return hit.clone();
+    }
+    let out = scrub_context_uncached(context);
+    if let Some(map) = cache.as_mut() {
+        map.insert(context.to_string(), out.clone());
+    }
+    out
+}
+
+fn scrub_context_uncached(context: &str) -> String {
     let mut out = context.to_string();
     for rule in RULES.iter() {
         let found: Vec<(usize, usize, usize)> = rule
@@ -561,13 +644,11 @@ mod tests {
             .unwrap();
         assert_eq!(verifier::classify(g).class, verifier::CLASS_CLIENT_SAFE);
 
-        // PII present
-        for id in [
-            "pii_email",
-            "pii_phone",
-            "pii_credit_card",
-            "pii_private_ip",
-        ] {
+        // PII present. NOTE: `jane.doe@fixture-corp.example` (`.example`
+        // TLD) is now correctly filtered as noise by `pii::is_noise_email`
+        // — this fixture previously relied on it being reported as PII.
+        // Real-email PII assertions live in `pii::tests`.
+        for id in ["pii_phone", "pii_credit_card", "pii_private_ip"] {
             assert!(rules.contains(&id), "missing {id} in {rules:?}");
             let c = found.iter().find(|f| f.rule_id == id).unwrap();
             assert_eq!(verifier::classify(c).class, verifier::CLASS_PII);
@@ -663,5 +744,83 @@ mod tests {
             fb.context
         );
         assert!(!fb.context.contains("sk_live_"));
+    }
+
+    #[test]
+    fn generic_suppressed_in_favour_of_specific_even_when_placeholder() {
+        // The AWS docs example key matches `aws_access_key` AND (inside an
+        // `apiKey:`/`secret:` assignment) `generic_secret_assignment`.
+        // The specific candidate must survive; the generic duplicate is
+        // dropped. (The verifier later demotes the specific candidate to
+        // `placeholder`, which keeps the audit trail — see
+        // `verifier::is_placeholder` matching "example".)
+        let src = format!(
+            "const awsSecret = '{}'; const k = '{}';",
+            fake_aws_key(),
+            fake_aws_key()
+        );
+        let findings = scan(&src, "https://x/app.js");
+        let aws: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "aws_access_key")
+            .collect();
+        assert_eq!(aws.len(), 1, "aws candidates: {:?}", aws.len());
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.rule_id != "generic_secret_assignment" || f.raw_value != fake_aws_key()),
+            "generic duplicate survived alongside specific: {:?}",
+            findings
+                .iter()
+                .map(|f| f.rule_id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn overlapping_specific_rules_keep_one_most_specific() {
+        // `rk_live_…` matches both `stripe_secret` (sk|rk) and the more
+        // specific `stripe_restricted`; exactly one must survive.
+        let rk = format!("rk_live_{}", "9xK2mQ7vR4tY8wZ3pL6nB1rT5yU0iOa");
+        let findings = scan(&format!("const k='{rk}';"), "https://x/app.js");
+        let hits: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.raw_value == rk)
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        assert_eq!(hits.len(), 1, "duplicate specific hits: {hits:?}");
+        assert_eq!(hits[0], "stripe_secret");
+        // A JWT matches both `supabase_anon_key` and `jwt`: keep the
+        // supabase rule (registered first = more specific).
+        let jwt = format!(
+            "eyJ{}\u{2e}eyJ{}\u{2e}sig{}",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(10)
+        );
+        let findings = scan(&format!("const t='{jwt}';"), "https://x/app.js");
+        let hits: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.raw_value == jwt)
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        assert_eq!(hits.len(), 1, "jwt duplicate hits: {hits:?}");
+        assert_eq!(hits[0], "supabase_anon_key");
+    }
+
+    #[test]
+    fn scrub_context_cache_is_pure() {
+        // Cached and uncached scrubbing must agree (cache is cost-only).
+        let ctx = format!(
+            "apiKey='{}' mail='someone@real-company.io'",
+            fake_stripe_key()
+        );
+        let mut cache = Some(std::collections::HashMap::new());
+        let a = redact_context_cached(&ctx, "irrelevant-irrelevant", "m", &mut cache);
+        let b = redact_context_cached(&ctx, "irrelevant-irrelevant", "m", &mut cache);
+        let c = redact_context(&ctx, "irrelevant-irrelevant", "m");
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert!(!a.contains("sk_live_"));
     }
 }

@@ -11,7 +11,8 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use super::secrets::{SecretCandidate, mask, redact_context};
+use super::secrets::{SecretCandidate, mask, redact_context_cached};
+use std::collections::HashMap;
 
 /// Replace any PII-shaped substrings in `text` with masked forms.
 /// Used to scrub stored context snippets (see `secrets::scrub_context`).
@@ -34,7 +35,17 @@ static EMAIL_RE: Lazy<Regex> = Lazy::new(|| {
 // NOTE: the `regex` crate has no lookahead/lookbehind. Digit boundaries are
 // enforced in code (neighbour chars must not be digits) — see `bounded_digits`.
 static PHONE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\+?\d{0,3}[\s.\-]?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}").expect("phone regex")
+    // Optional parens must be balanced: `(415)` or bare `415`, never
+    // `(415` or `415)`. The previous `\‍(?\d{3}\)?` accepted both
+    // unbalanced forms. Note the regex can still find a bare `415 …`
+    // *inside* `(415 …` at an offset; `bounded_digits` rejects a match
+    // immediately preceded by `(` (or followed by `)`) for exactly that
+    // reason. The country-code prefix separator stays optional so bare
+    // continuous 11-digit NANP (`14155550132`) and `+`-prefixed E.164
+    // (`+919876543210`) still match as single spans; the `12..=15` digit
+    // rule in `valid_phone` then requires the leading `+`.
+    Regex::new(r"\+?\d{0,3}[\s.\-]?(?:\(\d{3}\)|\d{3})[\s.\-]?\d{3}[\s.\-]?\d{4}")
+        .expect("phone regex")
 });
 static CARD_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?:\d[ \-]?){12,18}\d").expect("card regex"));
@@ -70,6 +81,7 @@ const NOISE_DOMAINS: &[&str] = &[
 pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut scrub_cache: Option<HashMap<String, String>> = Some(HashMap::new());
 
     let mut push = |rule_id: &str,
                     description: &str,
@@ -92,7 +104,7 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
             .replace('\n', " ")
             .trim()
             .to_string();
-        let context = redact_context(&raw_context, value, &masked);
+        let context = redact_context_cached(&raw_context, value, &masked, &mut scrub_cache);
         out.push(SecretCandidate {
             line,
             column,
@@ -162,7 +174,7 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
         }
         let value = m.as_str();
         let digits: String = value.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !valid_phone(&digits) {
+        if !valid_phone(&digits, value.starts_with('+')) {
             continue;
         }
         push(
@@ -175,9 +187,17 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
         );
     }
 
-    // US SSNs
+    // US SSNs (skip spans already claimed by a Luhn-valid card: a card's
+    // dashed groups can contain an SSN-shaped prefix, e.g.
+    // `123-45-6789-0000-007` is one 16-digit card, not card + SSN).
     for cap in SSN_RE.captures_iter(source) {
         let Some(m) = cap.get(1) else { continue };
+        if card_spans
+            .iter()
+            .any(|&(s, e)| m.start() < e && m.end() > s)
+        {
+            continue;
+        }
         let value = m.as_str();
         if !valid_ssn(value) {
             continue;
@@ -205,11 +225,24 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
         iban_candidates.push((m.start(), m.as_str().to_string()));
     }
     iban_candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    // Remember accepted (start, end) spans on the *compact* value so a
+    // shorter spaced/compact duplicate of the same IBAN — or a trailing
+    // fragment absorbed into a longer match — is not reported twice,
+    // while two distinct IBANs in one file are each kept.
+    let mut accepted_iban: Vec<(usize, usize, String)> = Vec::new();
     for (start, raw) in &iban_candidates {
         let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
         if compact.len() < 15 || compact.len() > 34 || !iban_mod97_ok(&compact) {
             continue;
         }
+        let end = *start + raw.len();
+        if accepted_iban
+            .iter()
+            .any(|(s, e, c)| c == &compact || (*start < *e && end > *s))
+        {
+            continue;
+        }
+        accepted_iban.push((*start, end, compact.clone()));
         push(
             "pii_iban",
             "IBAN (mod-97 valid)",
@@ -220,10 +253,17 @@ pub fn scan(source: &str, _asset_url: &str) -> Vec<SecretCandidate> {
         );
     }
 
-    // Private / internal IPs
+    // Private / internal IPs. Octets are range-checked (the regex's
+    // `\d{1,3}` happily accepts e.g. `192.168.999.1`). Loopback inside a
+    // URL (`wss://127.0.0.1:8080/socket`) is kept at `low` severity: it is
+    // a real internal endpoint reference, and the low rank keeps it from
+    // flooding the top of the report.
     for cap in PRIVATE_IP_RE.captures_iter(source) {
         let Some(m) = cap.get(1) else { continue };
         let value = m.as_str();
+        if !valid_ipv4(value) {
+            continue;
+        }
         // 127.0.0.1 is ubiquitous in bundles; keep loopback but it's low severity.
         let severity = if value.starts_with("127.") {
             "low"
@@ -263,8 +303,13 @@ fn severity_rank(severity: &str) -> u8 {
 fn bounded_digits(source: &str, start: usize, end: usize) -> bool {
     let before = source[..start].chars().next_back();
     let after = source[end..].chars().next();
-    !matches!(before, Some(c) if c.is_ascii_digit())
-        && !matches!(after, Some(c) if c.is_ascii_digit())
+    // Paren neighbours: a match starting right after `(` matched the
+    // bare-area-code alternative *inside* an unbalanced `(415 …` form
+    // (the balanced `(415)` form matches including the parens, at the
+    // earlier offset), and a match ending right before `)` is the
+    // `415)…` trailing-paren form's head. Reject both.
+    !matches!(before, Some(c) if c.is_ascii_digit() || c == '(')
+        && !matches!(after, Some(c) if c.is_ascii_digit() || c == ')')
 }
 
 fn is_noise_email(value: &str) -> bool {
@@ -273,12 +318,32 @@ fn is_noise_email(value: &str) -> bool {
         if NOISE_DOMAINS.contains(&domain) {
             return true;
         }
+        // Reserved documentation/example domains and their subdomains:
+        // `example.com`, `foo.example.com`, `mail.example.org`, any
+        // `*.example` TLD (RFC 2606 reserves `.example`), `*.test`,
+        // `*.localhost` / `localhost`. Without the subdomain/TLD rules,
+        // `user@mail.example.org` and `jane@fixture-corp.example`
+        // slipped through as "real" PII. Subdomain matching is on label
+        // boundaries (`ends_with(".example.com")`), never bare
+        // `contains`, so e.g. `notexample.com` stays a real domain.
+        if domain == "example"
+            || domain.ends_with(".example")
+            || NOISE_DOMAINS
+                .iter()
+                .any(|d| *d != "localhost" && domain.ends_with(&format!(".{d}")))
+            || domain == "localhost"
+            || domain.ends_with(".localhost")
+            || domain.ends_with(".test")
+        {
+            return true;
+        }
         if matches!(
             local,
-            "test" | "example" | "user" | "admin" | "noreply" | "no-reply" | "support@example.com"
+            "test" | "example" | "user" | "admin" | "noreply" | "no-reply"
         ) && (domain.starts_with("example")
             || domain.ends_with(".test")
-            || domain == "localhost")
+            || domain == "localhost"
+            || domain.ends_with(".example"))
         {
             return true;
         }
@@ -289,13 +354,39 @@ fn is_noise_email(value: &str) -> bool {
     false
 }
 
-fn valid_phone(digits: &str) -> bool {
+fn valid_phone(digits: &str, has_plus: bool) -> bool {
+    // Why 12–15 digit bare strings were dropped: an unformatted 12–15
+    // digit run in JS is far more often an epoch-ms timestamp (13 digits),
+    // a snowflake/numeric id, or a hex-ish constant than a phone number.
+    // E.164 mandates the leading `+` for international numbers, so
+    // 12–15 digit candidates are now accepted only when explicitly
+    // `+`-prefixed (i.e. the regex matched a leading `+`). 10-digit
+    // national numbers and 11-digit `1…` (NANP country code) stay accepted
+    // bare, as they were. This kills the epoch-ms FP class
+    // (`1745267890123`) while keeping `+44…`/`+91…` numbers.
     match digits.len() {
         10 => true,
-        11 => digits.starts_with('1'),
-        12..=15 => true, // country codes
+        11 => digits.starts_with('1') || has_plus,
+        12..=15 => has_plus,
         _ => false,
     }
+}
+
+fn valid_ipv4(value: &str) -> bool {
+    let mut parts = value.split('.');
+    for _ in 0..4 {
+        let Some(octet) = parts.next() else {
+            return false;
+        };
+        if octet.is_empty()
+            || octet.len() > 3
+            || !octet.bytes().all(|b| b.is_ascii_digit())
+            || octet.parse::<u16>().map(|v| v > 255).unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    parts.next().is_none()
 }
 
 fn valid_card(digits: &str) -> bool {
@@ -436,5 +527,152 @@ mod tests {
         let email = found.iter().find(|f| f.rule_id == "pii_email").unwrap();
         assert!(!email.context.contains("someone@real-company.io"));
         assert!(email.masked_value.contains("@real-company.io"));
+    }
+
+    #[test]
+    fn phone_rejects_epoch_ms_and_bare_long_ids_accepts_e164() {
+        // 13-digit epoch-ms timestamps are ubiquitous in JS bundles; the
+        // old validator accepted every 12-15 digit string as a "phone".
+        let ts = "1745267890123";
+        let found = scan(&format!("const t={ts};"), "https://x/app.js");
+        assert!(
+            found.iter().all(|f| f.rule_id != "pii_phone"),
+            "epoch-ms flagged as phone: {:?}",
+            found.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+        // 12-digit bare id likewise rejected; `+`-prefixed E.164 kept.
+        let found = scan("const id='123456789012';", "https://x/app.js");
+        assert!(found.iter().all(|f| f.rule_id != "pii_phone"));
+        let found = scan("const p='+919876543210';", "https://x/app.js");
+        assert!(
+            found.iter().any(|f| f.rule_id == "pii_phone"),
+            "E.164 missed: {:?}",
+            found.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+        // 10-digit national and 11-digit NANP still detected bare.
+        let found = scan(
+            "const p='4155550132'; const q='14155550132';",
+            "https://x/app.js",
+        );
+        assert_eq!(found.iter().filter(|f| f.rule_id == "pii_phone").count(), 2);
+    }
+
+    #[test]
+    fn phone_parens_must_be_balanced() {
+        // `(415 555-0132` and `415) 555-0132` are not phone numbers; the
+        // old regex `\(?\d{3}\)?` accepted both unbalanced forms.
+        for bad in ["(415 555-0132", "415) 555-0132"] {
+            let found = scan(&format!("tel '{bad}'"), "https://x/app.js");
+            assert!(
+                found.iter().all(|f| f.rule_id != "pii_phone"),
+                "unbalanced-paren form accepted: {bad}"
+            );
+        }
+        for good in ["(415) 555-0132", "+1 (415) 555-0132"] {
+            let found = scan(&format!("tel '{good}'"), "https://x/app.js");
+            assert!(
+                found.iter().any(|f| f.rule_id == "pii_phone"),
+                "balanced form missed: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssn_inside_luhn_card_not_double_reported() {
+        // One 16-digit Luhn-valid card whose dashed prefix is SSN-shaped.
+        // Previously reported as both card and SSN.
+        let found = scan("pay '123-45-6789-0000-007';", "https://x/app.js");
+        assert!(
+            found.iter().any(|f| f.rule_id == "pii_credit_card"),
+            "card missed: {:?}",
+            found.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+        assert!(
+            found.iter().all(|f| f.rule_id != "pii_ssn"),
+            "SSN double-reported inside card span"
+        );
+        // A standalone SSN is still reported.
+        let found = scan("ssn '123-45-6789';", "https://x/app.js");
+        assert!(found.iter().any(|f| f.rule_id == "pii_ssn"));
+    }
+
+    #[test]
+    fn iban_two_distinct_and_duplicate_spaced_compact() {
+        // Two distinct mod-97-valid IBANs in one file: both reported.
+        let src = "a='GB29 NWBK 6016 1331 9268 19'; b='DE89370400440532013000';";
+        let found = scan(src, "https://x/app.js");
+        let ibans: Vec<_> = found.iter().filter(|f| f.rule_id == "pii_iban").collect();
+        assert_eq!(
+            ibans.len(),
+            2,
+            "ibans: {:?}",
+            ibans.iter().map(|f| &f.masked_value).collect::<Vec<_>>()
+        );
+        // Same IBAN in spaced and compact form: reported exactly once
+        // (longest match wins; duplicate suppressed by span overlap).
+        let src = "a='GB29NWBK60161331926819'; b='GB29 NWBK 6016 1331 9268 19';";
+        let found = scan(src, "https://x/app.js");
+        assert_eq!(found.iter().filter(|f| f.rule_id == "pii_iban").count(), 1);
+    }
+
+    #[test]
+    fn email_noise_covers_example_subdomains_and_tld() {
+        for noise in [
+            "jane.doe@fixture-corp.example",
+            "user@mail.example.org",
+            "a@foo.example.com",
+            "user@test.localhost",
+        ] {
+            assert!(is_noise_email(noise), "{noise} should be noise");
+            let found = scan(&format!("mail '{noise}'"), "https://x/app.js");
+            assert!(
+                found.iter().all(|f| f.rule_id != "pii_email"),
+                "{noise} reported as PII"
+            );
+        }
+        // Real domains that merely contain the substring stay reported.
+        for real in ["jane@notexample.com", "jane@real-company.io"] {
+            assert!(!is_noise_email(real), "{real} wrongly filtered");
+        }
+    }
+
+    #[test]
+    fn private_ip_octets_range_checked_and_loopback_kept_low() {
+        let found = scan("bad '192.168.999.1';", "https://x/app.js");
+        assert!(found.iter().all(|f| f.rule_id != "pii_private_ip"));
+        // Loopback inside a WebSocket URL is an internal-endpoint
+        // reference: kept, but at low severity only.
+        let found = scan("sock='wss://127.0.0.1:8080/socket';", "https://x/app.js");
+        let ip = found
+            .iter()
+            .find(|f| f.rule_id == "pii_private_ip")
+            .expect("loopback in URL missed");
+        assert_eq!(ip.severity, "low");
+        let found = scan("host='http://10.0.4.21:8080/admin';", "https://x/app.js");
+        let ip = found
+            .iter()
+            .find(|f| f.rule_id == "pii_private_ip")
+            .expect("private IP in URL missed");
+        assert_eq!(ip.severity, "medium");
+    }
+
+    #[test]
+    fn digit_boundaries_at_string_edges() {
+        // `bounded_digits` uses chars on both sides; at the string edges
+        // there is no neighbour char, so the match must still be accepted
+        // (and a phone flush against digits must be rejected).
+        let found = scan("4155550132", "https://x/app.js");
+        assert!(
+            found.iter().any(|f| f.rule_id == "pii_phone"),
+            "edge phone missed"
+        );
+        let found = scan("94155550132777", "https://x/app.js");
+        assert!(
+            found.iter().all(|f| f.rule_id != "pii_phone"),
+            "digit-flanked run reported as phone"
+        );
+        assert!(bounded_digits("4155550132", 0, 10));
+        assert!(!bounded_digits("94155550132777", 1, 11));
+        assert!(bounded_digits("x4155550132y", 1, 11));
     }
 }
