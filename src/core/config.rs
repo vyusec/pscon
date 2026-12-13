@@ -66,11 +66,27 @@ pub struct ReconConfig {
     pub max_assets: usize,
     pub fetch_source_maps: bool,
     pub scan_secrets: bool,
+    /// Also hunt PII (email/phone/card/SSN/IBAN/private IP) in JS/text.
+    pub scan_pii: bool,
+    /// Opt-in live verification of credential-shaped findings against
+    /// read-only provider identity endpoints. Off by default: found keys
+    /// are classified offline by default and never sent anywhere unless
+    /// the user explicitly enables this for their authorized assessment.
+    pub verify_secrets: bool,
     pub verify: bool,
     pub safe_methods: Vec<String>,
     pub rate_limit_per_host_ms: u64,
     pub max_redirects: usize,
     pub include_third_party: bool,
+    /// Opt-in: also hunt historical JS served for this target on web.archive.org.
+    /// Off by default because it costs extra requests and third-party bandwidth.
+    pub archive_enabled: bool,
+    /// Max archived JS snapshots fetched per scan.
+    pub archive_max_snapshots: usize,
+    /// Only use Wayback snapshots from this year onward (0 = all years).
+    pub archive_from_year: u32,
+    /// Only use Wayback snapshots up to this year (0 = all years).
+    pub archive_to_year: u32,
 }
 
 impl Default for ReconConfig {
@@ -81,11 +97,17 @@ impl Default for ReconConfig {
             max_assets: 1000,
             fetch_source_maps: true,
             scan_secrets: true,
+            scan_pii: true,
+            verify_secrets: false,
             verify: true,
             safe_methods: vec!["GET".into(), "HEAD".into(), "OPTIONS".into()],
             rate_limit_per_host_ms: 120,
             max_redirects: 5,
             include_third_party: false,
+            archive_enabled: false,
+            archive_max_snapshots: 25,
+            archive_from_year: 0,
+            archive_to_year: 0,
         }
     }
 }

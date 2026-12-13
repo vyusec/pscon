@@ -164,6 +164,27 @@ impl Store {
             );
             "#,
         )?;
+        // Additive columns for archive provenance + smart verification.
+        // `ALTER TABLE ... ADD COLUMN` fails if the column already exists,
+        // so each is attempted and "duplicate column" errors ignored.
+        for stmt in [
+            "ALTER TABLE secrets ADD COLUMN origin TEXT NOT NULL DEFAULT 'live'",
+            "ALTER TABLE secrets ADD COLUMN archive_timestamp TEXT",
+            "ALTER TABLE secrets ADD COLUMN original_url TEXT",
+            "ALTER TABLE secrets ADD COLUMN exposure_class TEXT NOT NULL DEFAULT 'unknown'",
+            "ALTER TABLE secrets ADD COLUMN exposure_reason TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE secrets ADD COLUMN validation_status TEXT NOT NULL DEFAULT 'not_checked'",
+            "ALTER TABLE secrets ADD COLUMN validation_detail TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE assets ADD COLUMN origin TEXT NOT NULL DEFAULT 'live'",
+            "ALTER TABLE assets ADD COLUMN archive_timestamp TEXT",
+        ] {
+            if let Err(err) = conn.execute(stmt, []) {
+                let msg = err.to_string();
+                if !msg.contains("duplicate column") {
+                    return Err(err.into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -251,8 +272,8 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             "INSERT OR REPLACE INTO assets
-             (id, scan_id, url, kind, content_type, status, size, sha256, source, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, scan_id, url, kind, content_type, status, size, sha256, source, fetched_at, origin, archive_timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 asset.id.to_string(),
                 asset.scan_id.to_string(),
@@ -264,6 +285,8 @@ impl Store {
                 asset.sha256,
                 asset.source,
                 asset.fetched_at.to_rfc3339(),
+                asset.origin,
+                asset.archive_timestamp,
             ],
         )?;
         Ok(())
@@ -305,8 +328,10 @@ impl Store {
         conn.execute(
             "INSERT OR REPLACE INTO secrets
              (id, scan_id, asset_url, line, column, rule_id, provider, description, severity,
-              masked_value, entropy, is_real, risk, validated, context, discovered_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+              masked_value, entropy, is_real, risk, validated, context, discovered_at,
+              origin, archive_timestamp, original_url, exposure_class, exposure_reason,
+              validation_status, validation_detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 secret.id.to_string(),
                 secret.scan_id.to_string(),
@@ -324,6 +349,13 @@ impl Store {
                 secret.validated.map(|v| v as i64),
                 secret.context,
                 secret.discovered_at.to_rfc3339(),
+                secret.origin,
+                secret.archive_timestamp,
+                secret.original_url,
+                secret.exposure_class,
+                secret.exposure_reason,
+                secret.validation_status,
+                secret.validation_detail,
             ],
         )?;
         Ok(())
@@ -385,7 +417,7 @@ impl Store {
     pub fn assets_for_scan(&self, scan_id: Uuid) -> anyhow::Result<Vec<Asset>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, scan_id, url, kind, content_type, status, size, sha256, source, fetched_at
+            "SELECT id, scan_id, url, kind, content_type, status, size, sha256, source, fetched_at, origin, archive_timestamp
              FROM assets WHERE scan_id = ?1 ORDER BY url",
         )?;
         let rows = stmt.query_map(params![scan_id.to_string()], row_to_asset)?;
@@ -416,7 +448,9 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, scan_id, asset_url, line, column, rule_id, provider, description, severity,
-                    masked_value, entropy, is_real, risk, validated, context, discovered_at
+                    masked_value, entropy, is_real, risk, validated, context, discovered_at,
+                    origin, archive_timestamp, original_url, exposure_class, exposure_reason,
+                    validation_status, validation_detail
              FROM secrets WHERE scan_id = ?1 ORDER BY risk DESC",
         )?;
         let rows = stmt.query_map(params![scan_id.to_string()], row_to_secret)?;
@@ -578,6 +612,10 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         fetched_at: DateTime::parse_from_rfc3339(&row.get::<_, String>(9)?)
             .map(|d| d.with_timezone(&Utc))
             .map_err(to_sql_err)?,
+        origin: row
+            .get::<_, Option<String>>(10)?
+            .unwrap_or_else(|| "live".into()),
+        archive_timestamp: row.get(11)?,
     })
 }
 
@@ -626,6 +664,19 @@ fn row_to_secret(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretFinding> {
         discovered_at: DateTime::parse_from_rfc3339(&row.get::<_, String>(15)?)
             .map(|d| d.with_timezone(&Utc))
             .map_err(to_sql_err)?,
+        origin: row
+            .get::<_, Option<String>>(16)?
+            .unwrap_or_else(|| "live".into()),
+        archive_timestamp: row.get(17)?,
+        original_url: row.get(18)?,
+        exposure_class: row
+            .get::<_, Option<String>>(19)?
+            .unwrap_or_else(|| "unknown".into()),
+        exposure_reason: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+        validation_status: row
+            .get::<_, Option<String>>(21)?
+            .unwrap_or_else(|| "not_checked".into()),
+        validation_detail: row.get::<_, Option<String>>(22)?.unwrap_or_default(),
     })
 }
 

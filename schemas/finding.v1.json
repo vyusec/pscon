@@ -12,6 +12,9 @@
     "url": { "type": ["string", "null"] },
     "evidence": { "type": ["string", "null"] },
     "provider": { "type": ["string", "null"] },
-    "confidence": { "type": ["number", "null"] }
+    "confidence": { "type": ["number", "null"] },
+    "origin": { "enum": ["live", "archive", "null"] },
+    "exposure_class": { "type": ["string", "null"] },
+    "validation_status": { "type": ["string", "null"] }
   }
 }

@@ -141,6 +141,12 @@ pub struct Asset {
     pub sha256: Option<String>,
     pub source: Option<String>,
     pub fetched_at: DateTime<Utc>,
+    /// `live` for a current file, `archive` for a Wayback snapshot.
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    /// Wayback timestamp (`YYYYMMDDHHMMSS`) when `origin == "archive"`.
+    #[serde(default)]
+    pub archive_timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +189,42 @@ pub struct SecretFinding {
     pub validated: Option<bool>,
     pub context: Option<String>,
     pub discovered_at: DateTime<Utc>,
+    /// `live` for a current file, `archive` for a Wayback snapshot.
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    /// Wayback timestamp (`YYYYMMDDHHMMSS`) when `origin == "archive"`.
+    #[serde(default)]
+    pub archive_timestamp: Option<String>,
+    /// `live`/`archive` is not enough: this keeps the original archived URL.
+    #[serde(default)]
+    pub original_url: Option<String>,
+    /// Smart exposure classification (see `engine::verifier`): e.g.
+    /// `client_safe`, `public_identifier`, `live_credential`,
+    /// `likely_credential`, `session_token`, `jwt`, `pii`, `placeholder`.
+    #[serde(default = "default_exposure")]
+    pub exposure_class: String,
+    /// Human-readable reason for the exposure classification.
+    #[serde(default)]
+    pub exposure_reason: String,
+    /// Live provider validation outcome when `--verify-secrets` was used:
+    /// `valid` / `invalid` / `unknown` / `not_checked` / `skipped_client_safe`.
+    #[serde(default = "default_validation_status")]
+    pub validation_status: String,
+    /// Short provider response detail (never the raw secret).
+    #[serde(default)]
+    pub validation_detail: String,
+}
+
+fn default_origin() -> String {
+    "live".into()
+}
+
+fn default_exposure() -> String {
+    "unknown".into()
+}
+
+fn default_validation_status() -> String {
+    "not_checked".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

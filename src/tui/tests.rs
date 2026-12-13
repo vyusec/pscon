@@ -125,7 +125,7 @@ fn form_text_and_paste_cannot_trigger_global_actions() {
     let Modal::Form(form) = &a.modal else {
         panic!()
     };
-    assert_eq!(form.focus, 7);
+    assert_eq!(form.focus, 10);
 }
 #[test]
 fn cli_target_opens_prefilled_form_and_no_target_opens_welcome() {
@@ -305,8 +305,8 @@ async fn local_scan_form_to_results_history_and_four_report_exports() {
     form.fields[1] = Input::new("0");
     form.fields[2] = Input::new("1");
     form.fields[3] = Input::new("1");
-    form.toggles = [false; 3];
-    form.focus = 7;
+    form.toggles = [false; 6];
+    form.focus = 10;
     key(&mut a, KeyCode::Enter);
     assert!(a.scan_running);
     assert_eq!(a.screen, Screen::Overview);
@@ -463,7 +463,7 @@ async fn ctrl_enter_submits_from_toggle_without_changing_its_value() {
         panic!()
     };
     form.focus = 4;
-    form.toggles = [false; 3];
+    form.toggles = [false; 6];
     a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     assert!(a.scan_running);
     assert!(!a.scan_options.verify);

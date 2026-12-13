@@ -17,8 +17,13 @@ and CI.
 - Same-origin crawler and well-known file collection.
 - OXC-based JavaScript AST extraction, HTML/CSS/JSON/XML/GraphQL parsing.
 - Source-map recovery, including `sourcesContent` parsing.
+- Secret + PII hunting (emails, phones, Luhn cards, SSNs, IBANs, private IPs)
+  in live **and** archived (opt-in Wayback/archive.org) JavaScript, with a
+  smart verifier that separates browser-public client keys from real
+  credentials and optionally validates them live (read-only).
 - URL normalization, deduplication, and path-template clustering.
 - Passive secret detection with masked storage and reports.
+- Opt-in archive.org history: hunt older JS snapshots served for the target.
 - Safe endpoint verification (`GET`/`HEAD`/`OPTIONS` by default).
 - Laya → Jev → GPT-6 Luna decision cascade with heuristics fallback.
 - Interactive recon console with ASCII welcome screen, scan setup, recent scans,
@@ -182,8 +187,22 @@ pscon scan https://example.com \
   --depth 2 --max-pages 200 --max-assets 1000 \
   --no-decisions --no-verify --no-notify \
   --scope scope.txt \
-  --header "Authorization: Bearer ..." \
+  --header "Authorization: Bearer ***" \
   --cookie "session=..."
+```
+
+Archive + PII + live-verification flags:
+
+```bash
+# Hunt historical JS on web.archive.org too (opt-in, capped):
+pscon scan https://example.com --archive --archive-max 10 --no-decisions
+
+# Also validate classified credentials live (read-only provider checks;
+# client-safe keys and PII are never sent):
+pscon scan https://example.com --archive --verify-secrets --no-decisions
+
+# Disable PII hunting:
+pscon scan https://example.com --no-pii
 ```
 
 ## Configuration

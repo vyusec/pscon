@@ -124,25 +124,56 @@ fn render_markdown(report: &ScanReport) -> String {
     }
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "## Secrets");
+    let _ = writeln!(out, "## Secrets & PII");
     let _ = writeln!(out);
     if report.secrets.is_empty() {
-        let _ = writeln!(out, "No secret candidates detected.");
+        let _ = writeln!(out, "No secret/PII candidates detected.");
     } else {
-        let _ = writeln!(out, "| Risk | Rule | Provider | Masked value | Location |");
-        let _ = writeln!(out, "|---:|---|---|---|---|");
+        let _ = writeln!(
+            out,
+            "| Risk | Rule | Provider | Class | Origin | Masked value | Location |"
+        );
+        let _ = writeln!(out, "|---:|---|---|---|---|---|---|");
         for secret in report.secrets.iter().take(100) {
+            let origin = if secret.origin == "archive" {
+                format!(
+                    "archive {}",
+                    secret.archive_timestamp.as_deref().unwrap_or("?")
+                )
+            } else {
+                "live".into()
+            };
             let _ = writeln!(
                 out,
-                "| {:.2} | {} | {} | `{}` | {}:{} |",
+                "| {:.2} | {} | {} | {} | {} | `{}` | {}:{} |",
                 secret.risk,
                 secret.rule_id,
                 secret.provider,
+                secret.exposure_class,
+                origin,
                 escape_md(&secret.masked_value),
                 escape_md(&secret.asset_url),
                 secret.line
             );
         }
+        // Verification outcomes summary.
+        let mut verdicts: BTreeMap<String, usize> = BTreeMap::new();
+        for s in &report.secrets {
+            *verdicts.entry(s.validation_status.clone()).or_default() += 1;
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Verification");
+        let _ = writeln!(out);
+        for (status, count) in &verdicts {
+            let _ = writeln!(out, "- **{status}:** {count}");
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Values are masked. `client_safe`/`public_identifier` classes are \
+             browser-public by design (e.g. Firebase web config, Google Maps \
+             keys); `live_credential` classes grant real access."
+        );
     }
     let _ = writeln!(out);
 
@@ -231,12 +262,22 @@ fn render_html(report: &ScanReport) -> String {
             ep.sensitivity
         ));
     }
-    out.push_str("</table><h2>Secrets</h2><table><tr><th>Risk</th><th>Rule</th><th>Masked value</th><th>Location</th></tr>");
+    out.push_str("<h2>Secrets &amp; PII</h2><table><tr><th>Risk</th><th>Rule</th><th>Class</th><th>Origin</th><th>Masked value</th><th>Location</th></tr>");
     for secret in &report.secrets {
+        let origin = if secret.origin == "archive" {
+            format!(
+                "archive {}",
+                html_escape(secret.archive_timestamp.as_deref().unwrap_or("?"))
+            )
+        } else {
+            "live".into()
+        };
         out.push_str(&format!(
-            "<tr><td>{:.2}</td><td>{}</td><td><code>{}</code></td><td>{}:{}</td></tr>",
+            "<tr><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}:{}</td></tr>",
             secret.risk,
             html_escape(&secret.rule_id),
+            html_escape(&secret.exposure_class),
+            origin,
             html_escape(&secret.masked_value),
             html_escape(&secret.asset_url),
             secret.line
@@ -257,10 +298,35 @@ fn render_sarif(report: &ScanReport) -> serde_json::Value {
         }));
     }
     for secret in &report.secrets {
+        // Client-safe/public placeholders are not SARIF errors: they're
+        // expected in browser code. PII and credentials surface as results.
+        let level = match secret.exposure_class.as_str() {
+            "client_safe" | "public_identifier" | "placeholder" => "note",
+            _ if secret.risk >= 0.8 || secret.validation_status == "valid" => "error",
+            _ => "warning",
+        };
+        let mut message = format!(
+            "{}: {} [class={}, origin={}, validation={}]",
+            secret.description,
+            secret.asset_url,
+            secret.exposure_class,
+            secret.origin,
+            secret.validation_status
+        );
+        if secret.origin == "archive" {
+            message.push_str(&format!(
+                " (archived {} — {})",
+                secret.archive_timestamp.as_deref().unwrap_or("?"),
+                secret.original_url.as_deref().unwrap_or("")
+            ));
+        }
+        if !secret.validation_detail.is_empty() {
+            message.push_str(&format!(" ({})", secret.validation_detail));
+        }
         results.push(json!({
             "ruleId": format!("pscon/secret/{}", secret.rule_id),
-            "level": if secret.risk >= 0.8 { "error" } else { "warning" },
-            "message": { "text": format!("Potential secret: {} in {}", secret.description, secret.asset_url) },
+            "level": level,
+            "message": { "text": message },
             "locations": [{ "physicalLocation": {
                 "artifactLocation": { "uri": secret.asset_url },
                 "region": { "startLine": secret.line, "startColumn": secret.column }

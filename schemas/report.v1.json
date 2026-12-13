@@ -9,7 +9,35 @@
     "scan": { "type": "object" },
     "assets": { "type": "array" },
     "endpoints": { "type": "array" },
-    "secrets": { "type": "array" },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "origin": { "enum": ["live", "archive"] },
+          "archive_timestamp": { "type": ["string", "null"] },
+          "original_url": { "type": ["string", "null"] },
+          "exposure_class": {
+            "enum": [
+              "client_safe",
+              "public_identifier",
+              "live_credential",
+              "likely_credential",
+              "session_token",
+              "jwt",
+              "pii",
+              "placeholder",
+              "unknown"
+            ]
+          },
+          "exposure_reason": { "type": "string" },
+          "validation_status": {
+            "enum": ["valid", "invalid", "unknown", "not_checked", "pending", "skipped_client_safe"]
+          },
+          "validation_detail": { "type": "string" }
+        }
+      }
+    },
     "verifications": { "type": "array" },
     "decisions": { "type": "array" },
     "stats": { "type": "object", "additionalProperties": { "type": "integer" } }

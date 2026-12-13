@@ -49,6 +49,9 @@ impl Screen {
                 "Severity",
                 "Rule",
                 "Provider",
+                "Class",
+                "Origin",
+                "Validated",
                 "Masked value",
                 "Location",
             ],
@@ -105,7 +108,8 @@ pub(super) enum Modal {
 }
 pub(super) struct Form {
     pub fields: [Input; 4],
-    pub toggles: [bool; 3],
+    /// [verify, decisions, notify, archive, scan_pii, verify_secrets]
+    pub toggles: [bool; 6],
     pub focus: usize,
     pub errors: [String; 4],
 }
@@ -118,7 +122,14 @@ impl Form {
                 Input::new(options.max_pages.to_string()),
                 Input::new(options.max_assets.to_string()),
             ],
-            toggles: [options.verify, options.decisions, options.notify],
+            toggles: [
+                options.verify,
+                options.decisions,
+                options.notify,
+                options.archive_enabled,
+                options.scan_pii,
+                options.verify_secrets,
+            ],
             focus: 0,
             errors: Default::default(),
         }
@@ -491,6 +502,11 @@ impl App {
                 .secrets
                 .iter()
                 .map(|s| {
+                    let origin = if s.origin == "archive" {
+                        format!("archive:{}", s.archive_timestamp.as_deref().unwrap_or("?"))
+                    } else {
+                        "live".into()
+                    };
                     Record::new(
                         s.id,
                         vec![
@@ -498,6 +514,9 @@ impl App {
                             s.severity.clone(),
                             s.rule_id.clone(),
                             s.provider.clone(),
+                            s.exposure_class.clone(),
+                            origin,
+                            s.validation_status.clone(),
                             s.masked_value.clone(),
                             format!("{}:{}", s.asset_url, s.line),
                         ],
@@ -655,8 +674,17 @@ impl App {
             }),
             Screen::Secrets => self.secrets.iter().find(|s| s.id == id).map(|s| {
                 // Render only the stored masked value; omit source context which can contain credentials.
-                format!("Rule: {}\nProvider: {}\nSeverity: {}\nRisk: {:.2}\nValue: {}\nLocation: {}:{}:{}\nDescription: {}\nValidated: {:?}\nIs real: {:?}\nEntropy: {:.2}\n\nSource context is omitted to preserve secret masking.",
-                    s.rule_id, s.provider, s.severity, s.risk, s.masked_value, s.asset_url, s.line, s.column, s.description, s.validated, s.is_real, s.entropy)
+                let origin_line = if s.origin == "archive" {
+                    format!(
+                        "Origin: archive @ {}\nOriginal URL: {}\n",
+                        s.archive_timestamp.as_deref().unwrap_or("?"),
+                        s.original_url.as_deref().unwrap_or(s.asset_url.as_str())
+                    )
+                } else {
+                    "Origin: live\n".into()
+                };
+                format!("Rule: {}\nProvider: {}\nSeverity: {}\nRisk: {:.2}\nValue: {}\nLocation: {}:{}:{}\nDescription: {}\nValidated: {:?} ({})\n{}Exposure class: {} — {}\nValidation: {} {}\nIs real: {:?}\nEntropy: {:.2}\n\nSource context is omitted to preserve secret masking.",
+                    s.rule_id, s.provider, s.severity, s.risk, s.masked_value, s.asset_url, s.line, s.column, s.description, s.validated, s.validation_status, origin_line, s.exposure_class, s.exposure_reason, s.validation_status, s.validation_detail, s.is_real, s.entropy)
             }),
             Screen::Assets => self.assets.iter().find(|a| a.id == id).map(|a| serde_json::to_string_pretty(a).unwrap_or_default()),
             Screen::Decisions => self.decisions.iter().find(|d| d.id == id).map(|d| serde_json::to_string_pretty(d).unwrap_or_default()),
@@ -730,16 +758,16 @@ impl App {
             Modal::Form(form) => {
                 match key.code {
                     KeyCode::Esc => self.modal = Modal::None,
-                    KeyCode::Tab => form.focus = (form.focus + 1) % 8,
-                    KeyCode::BackTab => form.focus = (form.focus + 7) % 8,
+                    KeyCode::Tab => form.focus = (form.focus + 1) % 11,
+                    KeyCode::BackTab => form.focus = (form.focus + 10) % 11,
                     KeyCode::Char(' ') | KeyCode::Enter
-                        if (4..7).contains(&form.focus)
+                        if (4..10).contains(&form.focus)
                             && !key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
                         form.toggles[form.focus - 4] ^= true
                     }
                     KeyCode::Enter
-                        if form.focus == 7 || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        if form.focus == 10 || key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
                         if form.validate() {
                             self.target = Url::parse(form.fields[0].text.trim()).ok();
@@ -750,13 +778,16 @@ impl App {
                                 self.scan_options.verify,
                                 self.scan_options.decisions,
                                 self.scan_options.notify,
+                                self.scan_options.archive_enabled,
+                                self.scan_options.scan_pii,
+                                self.scan_options.verify_secrets,
                             ] = form.toggles;
                             self.start_scan();
                         } else {
                             form.focus = form.errors.iter().position(|s| !s.is_empty()).unwrap();
                         }
                     }
-                    KeyCode::Enter => form.focus = (form.focus + 1) % 8,
+                    KeyCode::Enter => form.focus = (form.focus + 1) % 11,
                     _ if form.focus < 4 => {
                         form.fields[form.focus].key(key);
                         form.validate();

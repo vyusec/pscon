@@ -49,9 +49,25 @@ enum Commands {
         no_decisions: bool,
         #[arg(long)]
         no_notify: bool,
+        /// Also hunt historical JS for this target on web.archive.org.
+        #[arg(long)]
+        archive: bool,
+        /// Max archived JS snapshots to fetch (with --archive).
+        #[arg(long)]
+        archive_max: Option<usize>,
+        /// Skip PII hunting in JS/text (emails/phones/cards/SSN/IBAN/IPs).
+        #[arg(long)]
+        no_pii: bool,
+        /// Opt-in live validation of classified credentials against
+        /// read-only provider identity endpoints (GitHub/Stripe/Slack/…).
+        /// Client-safe keys and PII are never sent.
+        #[arg(long)]
+        verify_secrets: bool,
+        #[arg(long = "max-secret-verifications")]
+        max_secret_verifications: Option<usize>,
         #[arg(long)]
         scope: Option<PathBuf>,
-        /// Extra HTTP header, e.g. "Authorization: Bearer ...".
+        /// Extra HTTP header, e.g. "Authorization: Bearer ***".
         #[arg(long = "header")]
         headers: Vec<String>,
         #[arg(long)]
@@ -198,6 +214,11 @@ async fn main() -> Result<()> {
             unsafe_verify,
             no_decisions,
             no_notify,
+            archive,
+            archive_max,
+            no_pii,
+            verify_secrets,
+            max_secret_verifications,
             scope,
             headers,
             cookie,
@@ -223,6 +244,20 @@ async fn main() -> Result<()> {
             options.unsafe_verify = unsafe_verify;
             options.decisions = !no_decisions;
             options.notify = !no_notify;
+            if archive {
+                options.archive_enabled = true;
+            }
+            if let Some(value) = archive_max {
+                options.archive_max_snapshots = value;
+                options.archive_enabled = true;
+            }
+            options.scan_pii = !no_pii;
+            if verify_secrets {
+                options.verify_secrets = true;
+            }
+            if let Some(value) = max_secret_verifications {
+                options.max_secret_verifications = value;
+            }
             if scope.is_some() {
                 options.scope_file = scope;
             }
@@ -238,7 +273,7 @@ async fn main() -> Result<()> {
             println!("scan:   {}", scan.id);
             println!("status: {}", scan.status.as_str());
             println!(
-                "found:  {} assets, {} endpoints, {} secrets, {} decisions",
+                "found:  {} assets, {} endpoints, {} secrets/PII, {} decisions",
                 scan.summary.assets,
                 scan.summary.endpoints,
                 scan.summary.secrets,

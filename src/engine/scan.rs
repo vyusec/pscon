@@ -17,15 +17,18 @@ use tracing::info;
 use url::Url;
 use uuid::Uuid;
 
+use crate::engine::archive::{ArchiveClient, ArchivedSnapshot};
 use crate::engine::classify::{classify_content_type, is_static};
 use crate::engine::decision::{
     DecisionEngine, EndpointTriage, SecretTriage, heuristic_endpoint, heuristic_secret,
 };
 use crate::engine::http::{Fetched, HttpClient};
+use crate::engine::hunter;
+use crate::engine::hunter::secrets::SecretCandidate;
 use crate::engine::normalize::{Normalizer, is_page_url};
 use crate::engine::parse::{self, Extracted};
 use crate::engine::report;
-use crate::engine::secrets;
+use crate::engine::verifier;
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -42,6 +45,15 @@ pub struct ScanOptions {
     pub scope_file: Option<PathBuf>,
     pub headers: Vec<(String, String)>,
     pub cookie: Option<String>,
+    /// Opt-in Wayback hunting for historical JS of this target.
+    pub archive_enabled: bool,
+    pub archive_max_snapshots: usize,
+    /// Also hunt PII in live + archived JS.
+    pub scan_pii: bool,
+    /// Opt-in live provider verification of classified credentials.
+    pub verify_secrets: bool,
+    /// Cap on live secret verifications per scan.
+    pub max_secret_verifications: usize,
 }
 
 impl ScanOptions {
@@ -60,6 +72,11 @@ impl ScanOptions {
             scope_file: config.scope.file.clone(),
             headers: Vec::new(),
             cookie: None,
+            archive_enabled: config.recon.archive_enabled,
+            archive_max_snapshots: config.recon.archive_max_snapshots,
+            scan_pii: config.recon.scan_pii,
+            verify_secrets: config.recon.verify_secrets,
+            max_secret_verifications: 25,
         }
     }
 }
@@ -111,6 +128,7 @@ impl ScanEngine {
             session.enqueue_page_links(0);
             session.drain_pages().await?;
             session.drain_assets().await?;
+            session.hunt_archive().await;
             session.finalize().await
         }
         .await;
@@ -172,6 +190,7 @@ impl ScanEngine {
             session.enqueue_page_links(0);
             session.drain_pages().await?;
             session.drain_assets().await?;
+            session.hunt_archive().await;
             session.finalize().await
         }
         .await;
@@ -232,6 +251,7 @@ impl ScanEngine {
             seen_pages: HashSet::new(),
             endpoints: HashMap::new(),
             secrets: HashMap::new(),
+            raw_secrets: HashMap::new(),
             asset_count: 0,
             page_count: 0,
             started: Instant::now(),
@@ -264,6 +284,9 @@ struct ScanSession {
     seen_pages: HashSet<String>,
     endpoints: HashMap<String, Endpoint>,
     secrets: HashMap<String, SecretFinding>,
+    /// Raw matched values keyed like `secrets`, held in memory only so the
+    /// opt-in live verifier can use them. Never written to storage/reports.
+    raw_secrets: HashMap<String, SecretCandidate>,
     asset_count: usize,
     page_count: usize,
     started: Instant,
@@ -296,10 +319,23 @@ impl ScanSession {
     }
 
     fn ingest_text(&mut self, base: &Url, kind: AssetKind, text: &str, source: Option<String>) {
+        self.ingest_text_origin(base, kind, text, source, None);
+    }
+
+    /// Like `ingest_text` but tags findings/assets as archived when
+    /// `archive` is `Some((timestamp, original_url))`.
+    fn ingest_text_origin(
+        &mut self,
+        base: &Url,
+        kind: AssetKind,
+        text: &str,
+        source: Option<String>,
+        archive: Option<(&str, &str)>,
+    ) {
         let extracted = parse::parse(kind, text, base);
         self.process_extracted(extracted, base, source.clone());
         if kind == AssetKind::JavaScript || kind == AssetKind::Json || kind == AssetKind::GraphQl {
-            self.scan_secrets(base, text);
+            self.scan_secrets_origin(base, text, archive);
         }
     }
 
@@ -483,40 +519,190 @@ impl ScanSession {
         self.endpoints.insert(key, endpoint);
     }
 
-    fn scan_secrets(&mut self, base: &Url, text: &str) {
-        if !self.config.recon.scan_secrets {
+    fn scan_secrets_origin(&mut self, base: &Url, text: &str, archive: Option<(&str, &str)>) {
+        if !self.config.recon.scan_secrets && !self.options.scan_pii {
             return;
         }
         let asset_url = base.to_string();
-        for candidate in secrets::scan(text, &asset_url) {
+        let candidates = hunter::hunt_with(
+            text,
+            &asset_url,
+            self.config.recon.scan_secrets,
+            self.options.scan_pii,
+        );
+        for candidate in candidates {
+            let (origin, archive_ts, original_url) = match archive {
+                Some((ts, orig)) => (
+                    "archive".to_string(),
+                    Some(ts.to_string()),
+                    Some(orig.to_string()),
+                ),
+                None => ("live".to_string(), None, None),
+            };
             let key = format!(
-                "{}:{}:{}:{}",
-                candidate.rule_id, candidate.masked_value, candidate.line, asset_url
+                "{}:{}:{}:{}:{}",
+                candidate.rule_id, candidate.masked_value, candidate.line, asset_url, origin
             );
             if self.secrets.contains_key(&key) {
                 continue;
             }
+            let classification = verifier::classify(&candidate);
             let heuristic = heuristic_secret(&candidate.severity, candidate.entropy);
+            let adjusted_risk =
+                verifier::adjusted_risk(heuristic.risk, &classification).clamp(0.0, 1.0);
+            let is_real = if classification.class == verifier::CLASS_PLACEHOLDER {
+                Some(false)
+            } else {
+                heuristic.is_real
+            };
             let finding = SecretFinding {
                 id: Uuid::new_v4(),
                 scan_id: self.scan_id,
                 asset_url: asset_url.clone(),
                 line: candidate.line,
                 column: candidate.column,
-                rule_id: candidate.rule_id,
-                provider: candidate.provider,
-                description: candidate.description,
-                severity: candidate.severity,
-                masked_value: candidate.masked_value,
+                rule_id: candidate.rule_id.clone(),
+                provider: candidate.provider.clone(),
+                description: candidate.description.clone(),
+                severity: candidate.severity.clone(),
+                masked_value: candidate.masked_value.clone(),
                 entropy: candidate.entropy,
-                is_real: heuristic.is_real,
-                risk: heuristic.risk,
+                is_real,
+                risk: adjusted_risk,
                 validated: None,
-                context: Some(candidate.context),
+                context: Some(candidate.context.clone()),
                 discovered_at: chrono::Utc::now(),
+                origin,
+                archive_timestamp: archive_ts,
+                original_url,
+                exposure_class: classification.class.clone(),
+                exposure_reason: classification.reason.clone(),
+                validation_status: if classification.live_checkable && self.options.verify_secrets {
+                    "pending".into()
+                } else if classification.live_checkable {
+                    "not_checked".into()
+                } else {
+                    // Never sent to a provider: client-safe/public/placeholder/PII.
+                    "skipped_client_safe".into()
+                },
+                validation_detail: String::new(),
             };
+            self.raw_secrets.insert(key.clone(), candidate);
             self.secrets.insert(key, finding);
         }
+    }
+
+    /// Opt-in Wayback hunting: discover archived JS for the target host,
+    /// fetch newest snapshot per unique file, hunt secrets+PII in it.
+    /// Findings are tagged `origin="archive"` with timestamp + original URL.
+    /// Failures are logged, never fatal to the scan.
+    async fn hunt_archive(&mut self) {
+        if !self.options.archive_enabled {
+            return;
+        }
+        let client = match ArchiveClient::new(
+            &self.config.general.user_agent,
+            self.config.general.timeout_secs,
+            self.config.general.max_body_bytes,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                self.log("warn", format!("archive client unavailable: {err}"));
+                return;
+            }
+        };
+        self.emit_stage(
+            "archive",
+            format!("querying web.archive.org for {}", self.target),
+            0.70,
+        );
+        let snaps = match client
+            .discover_js(
+                &self.target,
+                self.options.archive_max_snapshots,
+                self.config.recon.archive_from_year,
+                self.config.recon.archive_to_year,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                self.log("warn", format!("archive CDX lookup failed: {err}"));
+                return;
+            }
+        };
+        if snaps.is_empty() {
+            self.log(
+                "info",
+                format!("no archived JS snapshots for {}", self.target),
+            );
+            return;
+        }
+        self.log(
+            "info",
+            format!(
+                "hunting {} archived JS snapshot(s) from Wayback",
+                snaps.len()
+            ),
+        );
+        for snap in &snaps {
+            self.hunt_one_snapshot(&client, snap).await;
+        }
+    }
+
+    async fn hunt_one_snapshot(&mut self, client: &ArchiveClient, snap: &ArchivedSnapshot) {
+        // Scope: the *original* URL must belong to the target scope.
+        let Ok(orig_url) = Url::parse(&snap.original_url) else {
+            return;
+        };
+        if !self.scope.is_allowed(&orig_url) {
+            return;
+        }
+        let text = match client.fetch_snapshot(snap).await {
+            Ok(t) => t,
+            Err(err) => {
+                self.log(
+                    "warn",
+                    format!(
+                        "archive fetch failed {} @{}: {err}",
+                        snap.original_url, snap.timestamp
+                    ),
+                );
+                return;
+            }
+        };
+        // Record the archived asset itself.
+        let asset = Asset {
+            id: Uuid::new_v4(),
+            scan_id: self.scan_id,
+            url: snap.original_url.clone(),
+            kind: AssetKind::JavaScript,
+            content_type: Some("application/javascript (wayback)".into()),
+            status: Some(snap.status),
+            size: text.len(),
+            sha256: Some(sha256_hex(text.as_bytes())),
+            source: Some(format!("wayback:{}", snap.timestamp)),
+            fetched_at: chrono::Utc::now(),
+            origin: "archive".into(),
+            archive_timestamp: Some(snap.timestamp.clone()),
+        };
+        if let Err(err) = self.store.insert_asset(&asset) {
+            self.log("warn", format!("failed to store archived asset: {err}"));
+        }
+        self.events.scan(ScanEvent::Asset {
+            scan_id: self.scan_id,
+            asset,
+        });
+        self.asset_count += 1;
+        // Parse endpoints from archived JS too, then hunt secrets+PII.
+        let base = orig_url.clone();
+        self.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            &text,
+            Some(format!("wayback:{}", snap.timestamp)),
+            Some((&snap.timestamp, &snap.original_url)),
+        );
     }
 
     async fn drain_pages(&mut self) -> Result<()> {
@@ -684,6 +870,8 @@ impl ScanSession {
             sha256: Some(sha256_hex(&fetched.body)),
             source: pending.source.clone(),
             fetched_at: chrono::Utc::now(),
+            origin: "live".into(),
+            archive_timestamp: None,
         };
         if let Err(err) = self.store.insert_asset(&asset) {
             self.log("warn", format!("failed to store asset: {err}"));
@@ -750,8 +938,23 @@ impl ScanSession {
 
         let mut secrets: Vec<SecretFinding> = self.secrets.drain().map(|(_, v)| v).collect();
         secrets.sort_by(|a, b| b.risk.total_cmp(&a.risk));
+
+        // Opt-in live validation (read-only provider identity checks).
+        // Only classified credentials are sent; client_safe/public/PII/
+        // placeholders are never transmitted. Raw values live only in
+        // `self.raw_secrets` (in-memory) and are dropped at end of scan.
+        if self.options.verify_secrets {
+            self.verify_secrets_live(&mut secrets).await;
+            secrets.sort_by(|a, b| b.risk.total_cmp(&a.risk));
+        }
+
         for (idx, secret) in secrets.iter_mut().enumerate() {
-            if idx < self.options.max_model_secrets {
+            if idx < self.options.max_model_secrets
+                && !matches!(
+                    secret.exposure_class.as_str(),
+                    verifier::CLASS_PII | verifier::CLASS_PLACEHOLDER | verifier::CLASS_CLIENT_SAFE
+                )
+            {
                 let state = json!({
                     "target": self.target.to_string(),
                     "secret": {
@@ -762,6 +965,10 @@ impl ScanSession {
                         "entropy": secret.entropy,
                         "context": secret.context,
                         "asset": secret.asset_url,
+                        "origin": secret.origin,
+                        "exposure_class": secret.exposure_class,
+                        "exposure_reason": secret.exposure_reason,
+                        "validation_status": secret.validation_status,
                     }
                 });
                 if let Some(triage) = self
@@ -814,6 +1021,94 @@ impl ScanSession {
         self.store
             .load_scan(self.scan_id)?
             .context("scan disappeared after completion")
+    }
+
+    /// Opt-in live secret validation for findings already drained into
+    /// `secrets`. Only `live_checkable` classes (credentials/likely) are
+    /// sent to providers; capped by `max_secret_verifications`. Matching
+    /// between findings and in-memory raw candidates is by masked value +
+    /// rule + asset (keys used at insert time may differ after drain).
+    async fn verify_secrets_live(&mut self, secrets: &mut [SecretFinding]) {
+        let cap = self.options.max_secret_verifications.max(1);
+        let mut checked = 0usize;
+        // Index raw candidates for lookup.
+        let raw_index: HashMap<(String, String, String), SecretCandidate> = self
+            .raw_secrets
+            .values()
+            .map(|c| {
+                (
+                    (
+                        c.rule_id.clone(),
+                        c.masked_value.clone(),
+                        c.raw_value.clone(),
+                    ),
+                    c.clone(),
+                )
+            })
+            .collect();
+        for secret in secrets.iter_mut() {
+            if checked >= cap {
+                break;
+            }
+            if secret.validation_status != "pending" {
+                continue;
+            }
+            // Find a raw candidate with same rule+masked (asset may vary
+            // between live/archive: prefer exact asset match via key scan).
+            let candidate = self
+                .raw_secrets
+                .values()
+                .find(|c| c.rule_id == secret.rule_id && c.masked_value == secret.masked_value)
+                .cloned()
+                .or_else(|| {
+                    raw_index
+                        .values()
+                        .find(|c| {
+                            c.rule_id == secret.rule_id && c.masked_value == secret.masked_value
+                        })
+                        .cloned()
+                });
+            let Some(candidate) = candidate else {
+                secret.validation_status = "unknown".into();
+                secret.validation_detail = "no in-memory candidate for live check".into();
+                continue;
+            };
+            checked += 1;
+            match verifier::validate_live(&candidate).await {
+                Some(verdict) => {
+                    secret.validation_status = verdict.status.clone();
+                    secret.validation_detail = verdict.detail.clone();
+                    secret.validated = match verdict.status.as_str() {
+                        "valid" => Some(true),
+                        "invalid" => Some(false),
+                        _ => None,
+                    };
+                    match verdict.status.as_str() {
+                        // Confirmed live credential: boost hard.
+                        "valid" => {
+                            secret.risk = secret.risk.clamp(0.9, 1.0);
+                            secret.is_real = Some(true);
+                        }
+                        // Provider rejected it: demote so noise sinks.
+                        "invalid" => {
+                            secret.risk = (secret.risk * 0.3).clamp(0.0, 1.0);
+                            secret.is_real = Some(false);
+                        }
+                        _ => {}
+                    }
+                }
+                None => {
+                    secret.validation_status = "unknown".into();
+                    secret.validation_detail = "no safe live check for this provider".into();
+                }
+            }
+        }
+        if checked > 0 {
+            self.log(
+                "info",
+                format!("live-verified {checked} secret candidate(s) (opt-in)"),
+            );
+        }
     }
 
     async fn verify_endpoints(&mut self) {
@@ -913,6 +1208,26 @@ fn apply_endpoint_triage(endpoint: &mut Endpoint, triage: EndpointTriage) {
 }
 
 fn apply_secret_triage(secret: &mut SecretFinding, triage: SecretTriage) {
+    // A live provider verdict is stronger than a model opinion: never let
+    // triage downgrade a confirmed-valid credential or upgrade a rejected one.
+    if secret.validation_status == "valid" {
+        secret.is_real = Some(true);
+        secret.risk = secret.risk.max(0.9);
+        return;
+    }
+    if secret.validation_status == "invalid" {
+        secret.is_real = Some(false);
+        secret.risk = (secret.risk * 0.3).clamp(0.0, 1.0);
+        return;
+    }
+    // Offline classes that are client-safe placeholders stay demoted.
+    if matches!(
+        secret.exposure_class.as_str(),
+        verifier::CLASS_PLACEHOLDER | verifier::CLASS_CLIENT_SAFE
+    ) {
+        secret.is_real = Some(false);
+        return;
+    }
     secret.is_real = triage.is_real;
     secret.risk = triage.risk;
     secret.validated = None;

@@ -720,7 +720,7 @@ fn overview(frame: &mut Frame, app: &mut App, area: Rect) {
             ("ASSETS", app.assets.len(), accent()),
             ("ENDPOINTS", app.endpoints.len(), accent()),
             (
-                "SECRETS",
+                "SECRETS/PII",
                 app.secrets.len(),
                 if app.secrets.is_empty() {
                     accent()
@@ -878,9 +878,9 @@ fn table(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         Screen::Secrets => {
             if wide {
-                vec![0, 1, 2, 3, 4, 5]
+                vec![0, 1, 2, 3, 4, 5, 6, 7, 8]
             } else {
-                vec![0, 1, 2, 5]
+                vec![0, 1, 2, 4, 8]
             }
         }
         Screen::Assets => vec![0, 1, 2, 3],
@@ -902,7 +902,7 @@ fn table(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let flexible = match app.screen {
         Screen::Assets => 3,
-        Screen::Secrets if !wide => 5,
+        Screen::Secrets if !wide => 8,
         Screen::History if !wide => 2,
         _ => 2,
     };
@@ -922,7 +922,10 @@ fn table(frame: &mut Frame, app: &mut App, area: Rect) {
                     (Screen::Secrets, 1) => 10,
                     (Screen::Secrets, 2) => 20,
                     (Screen::Secrets, 3) => 12,
-                    (Screen::Secrets, 4) => 18,
+                    (Screen::Secrets, 4) => 16,
+                    (Screen::Secrets, 5) => 14,
+                    (Screen::Secrets, 6) => 13,
+                    (Screen::Secrets, 7) => 18,
                     (Screen::Decisions, 0) => 11,
                     (Screen::Decisions, 3) => 12,
                     (Screen::Decisions, 4) => 10,
@@ -1006,7 +1009,18 @@ fn cell_style(screen: Screen, col: usize, raw: &str, risk_value: f32) -> Style {
             0 => risk(risk_value).add_modifier(Modifier::BOLD),
             1 => severity_style(raw),
             2 => Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            4 => Style::default().fg(AMBER),
+            4 => Style::default().fg(match raw {
+                "live_credential" => RED,
+                "client_safe" | "public_identifier" => GREEN,
+                "pii" => AMBER,
+                _ => TEXT,
+            }),
+            6 => Style::default().fg(match raw {
+                "valid" => GREEN,
+                "invalid" => MUTED,
+                _ => TEXT,
+            }),
+            7 => Style::default().fg(AMBER),
             _ => Style::default().fg(TEXT),
         },
         Screen::Assets => match col {
@@ -1169,7 +1183,7 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
     match &mut app.modal {
         Modal::None => {}
         Modal::Form(form) => {
-            let outer = popup(area, 84, 31);
+            let outer = popup(area, 84, 36);
             frame.render_widget(Clear, outer);
             frame.render_widget(block("NEW SCAN / session settings"), outer);
             let content = inset(outer, 2, 1);
@@ -1216,6 +1230,9 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 "Safe endpoint verification",
                 "Decision providers",
                 "Notifications",
+                "Archive.org history (Wayback JS)",
+                "PII hunting (email/phone/card/SSN/IBAN)",
+                "Verify secrets live (read-only, opt-in)",
             ];
             for (i, label) in toggle_labels.iter().enumerate() {
                 let focused = form.focus == i + 4;
@@ -1256,7 +1273,7 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 y += 1;
             }
             y += 1;
-            let submit_focused = form.focus == 7;
+            let submit_focused = form.focus == 10;
             let submit_style = if app.scan_running {
                 faint()
             } else if submit_focused {

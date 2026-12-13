@@ -27,7 +27,53 @@ example.com
 - pscon does not send exploit payloads; it records status, headers, body hash,
   and a redacted snippet.
 
-## Secrets
+## Secrets & PII hunting
+
+Every JavaScript/JSON/GraphQL asset — live or archived — is hunted for:
+
+- **Credentials**: AWS, GitHub/GitLab, Slack, Stripe, Google, OpenAI,
+  Anthropic, SendGrid, Twilio, npm, Heroku, Supabase, Discord/Telegram
+  webhooks, JWTs, private keys, database URLs, bearer tokens.
+- **PII**: emails, phone numbers, payment cards (Luhn-checked), US SSNs,
+  IBANs (mod-97), private/internal IPs. Noise domains and invalid shapes
+  are filtered; all values are stored masked only.
+
+### Archive.org (Wayback) history
+
+With `--archive` (or `recon.archive_enabled = true`), pscon queries the
+Wayback CDX API for `.js` captures of the target host, fetches the newest
+snapshot per unique file (digest-deduped), parses it, and hunts it with
+the same engines. Findings carry `origin="archive"`, the Wayback
+timestamp, and the original URL. The original URL must still be in scope;
+only `web.archive.org` itself is contacted outside the target scope.
+Caps: `--archive-max <n>` (default 25), `--archive-from-year` /
+`--archive-to-year` via config.
+
+### Smart verification
+
+Findings are classified offline before any network call:
+
+| Class | Meaning | Examples |
+|---|---|---|
+| `client_safe` | Browser-public by design | Firebase web config, Google Maps keys in Maps context, Supabase `anon` JWTs |
+| `public_identifier` | Public unless restricted | Google API keys without Maps context |
+| `live_credential` | Grants real access | Stripe live secret keys, GitHub tokens, AWS pairs, private keys |
+| `likely_credential` | Probably real | Generic secret assignments, Discord/Telegram |
+| `session_token` / `jwt` | Bearer/JWT shapes (decoded: `alg`, `exp`, `role`) | — |
+| `pii` | Personal data | email/phone/card/SSN/IBAN/IP |
+| `placeholder` | Example/test/docs values | demoted hard |
+
+With `--verify-secrets`, `live_credential`/`likely_credential` findings
+are validated against read-only provider identity endpoints (GitHub
+`/user`, Stripe account, Slack `auth.test`, OpenAI models, SendGrid
+scopes, Discord webhook GET). Confirmed-valid findings are boosted;
+provider-rejected ones sink. Client-safe keys and PII are **never**
+sent anywhere. Raw values are held in memory only for the check and
+never stored; stored context is redacted.
+
+```bash
+pscon scan https://example.com --archive --verify-secrets --no-decisions
+```
 
 - Secret values are masked in storage, reports, and cloud decision requests.
 - Raw secret values are not stored by default.
