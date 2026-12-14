@@ -96,6 +96,42 @@ pub struct ReconConfig {
     pub archive_from_year: u32,
     /// Only use Wayback snapshots up to this year (0 = all years).
     pub archive_to_year: u32,
+    /// Historical-JS selection strategy: "scored" (cross-source
+    /// ranking, default) or "newest" (legacy per-source newest-first).
+    #[serde(default = "default_historical_ranking")]
+    pub historical_ranking: String,
+    /// Max distinct digests retained per URL group during historical
+    /// selection (1 = newest-only; default 2).
+    #[serde(default = "default_historical_versions_per_url")]
+    pub historical_versions_per_url: usize,
+    /// Opt-in related-endpoint inference (Task 20): generate candidate
+    /// endpoints absent from every bundle (sibling verbs, twin
+    /// methods, version twins) and store them as `inferred:*` rows.
+    /// Off by default; `max_inferred_endpoints` also gates generation.
+    #[serde(default)]
+    pub infer_related_endpoints: bool,
+    /// Cap on inferred endpoints stored per scan (0 = off regardless
+    /// of `infer_related_endpoints`).
+    #[serde(default)]
+    pub max_inferred_endpoints: usize,
+    /// Emit the cross-version history artifact (`versions.json` /
+    /// `versions.md`) beside `report.json` on every report write.
+    /// Masked secret values only; safe to share with AI providers.
+    /// On by default; `--no-version-history` opts out per scan.
+    #[serde(default = "default_true")]
+    pub emit_version_history: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_historical_ranking() -> String {
+    "scored".into()
+}
+
+fn default_historical_versions_per_url() -> usize {
+    2
 }
 
 impl Default for ReconConfig {
@@ -120,6 +156,11 @@ impl Default for ReconConfig {
             archive_max_snapshots: 25,
             archive_from_year: 0,
             archive_to_year: 0,
+            historical_ranking: default_historical_ranking(),
+            historical_versions_per_url: default_historical_versions_per_url(),
+            infer_related_endpoints: false,
+            max_inferred_endpoints: 0,
+            emit_version_history: true,
         }
     }
 }
@@ -337,5 +378,66 @@ impl Config {
             .token
             .clone()
             .or_else(|| std::env::var("PSCON_BRIDGE_TOKEN").ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_ranking_defaults_to_scored_when_absent() {
+        // Old configs without the key must still parse (struct-level
+        // `#[serde(default)]` on ReconConfig + field default fn).
+        let old: ReconConfig =
+            toml::from_str("crawl_depth = 2\n").expect("old recon table without key parses");
+        assert_eq!(old.historical_ranking, "scored");
+        // A completely empty config parses too.
+        let cfg: Config = toml::from_str("").expect("empty config parses");
+        assert_eq!(cfg.recon.historical_ranking, "scored");
+    }
+
+    #[test]
+    fn historical_versions_per_url_defaults_to_two_when_absent() {
+        // Old configs without the key must still parse (struct-level
+        // `#[serde(default)]` on ReconConfig + field default fn).
+        let old: ReconConfig =
+            toml::from_str("crawl_depth = 2\n").expect("old recon table without key parses");
+        assert_eq!(old.historical_versions_per_url, 2);
+        let cfg: Config = toml::from_str("").expect("empty config parses");
+        assert_eq!(cfg.recon.historical_versions_per_url, 2);
+        assert_eq!(ReconConfig::default().historical_versions_per_url, 2);
+    }
+
+    #[test]
+    fn historical_ranking_parses_explicit_newest() {
+        let cfg: Config =
+            toml::from_str("[recon]\nhistorical_ranking = \"newest\"\n").expect("parse");
+        assert_eq!(cfg.recon.historical_ranking, "newest");
+        assert_eq!(ReconConfig::default().historical_ranking, "scored");
+    }
+
+    #[test]
+    fn infer_knobs_default_off_when_absent() {
+        // Task 20: inference is off by default and budget 0.
+        let old: ReconConfig =
+            toml::from_str("crawl_depth = 2\n").expect("old recon table without key parses");
+        assert!(!old.infer_related_endpoints);
+        assert_eq!(old.max_inferred_endpoints, 0);
+        let cfg: Config = toml::from_str("").expect("empty config parses");
+        assert!(!cfg.recon.infer_related_endpoints);
+        assert_eq!(cfg.recon.max_inferred_endpoints, 0);
+        assert!(!ReconConfig::default().infer_related_endpoints);
+        assert_eq!(ReconConfig::default().max_inferred_endpoints, 0);
+    }
+
+    #[test]
+    fn emit_version_history_defaults_on_when_absent() {
+        let old: ReconConfig =
+            toml::from_str("crawl_depth = 2\n").expect("old recon table without key parses");
+        assert!(old.emit_version_history);
+        let cfg: Config = toml::from_str("").expect("empty config parses");
+        assert!(cfg.recon.emit_version_history);
+        assert!(ReconConfig::default().emit_version_history);
     }
 }

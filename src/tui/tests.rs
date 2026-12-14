@@ -48,6 +48,7 @@ fn endpoint(app: &App, name: &str, priority: f32) -> Endpoint {
         "id": Uuid::new_v4(), "scan_id": app.scan.as_ref().unwrap().id,
         "method": "GET", "url": format!("https://example.test/{name}"),
         "normalized": name, "path_template": name, "params": [], "source_asset": "https://example.test/app.js",
+        "origin": "live", "archive_timestamp": null, "inferred_from": null,
         "source_line": 42, "context": "fetch('/api')", "role": "api", "sensitivity": priority,
         "auth_required": true, "verify_safe": true, "priority": priority, "confidence": 0.9,
         "provider": "heuristic", "discovered_at": app.scan.as_ref().unwrap().started_at,

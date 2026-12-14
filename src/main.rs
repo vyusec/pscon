@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -27,6 +28,10 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+// The `Scan` variant carries every scan flag (clap derive needs the
+// fields inline); it is constructed once per process, so boxing the
+// payload would be churn for no runtime win.
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Scan a URL headlessly.
     Scan {
@@ -64,9 +69,28 @@ enum Commands {
         /// consume this cap.
         #[arg(long)]
         archive_max: Option<usize>,
+        /// Historical-JS ranking strategy: scored|newest (default from config).
+        #[arg(long = "archive-rank", value_parser = ["scored", "newest"])]
+        archive_rank: Option<String>,
+        /// Max distinct digests kept per URL during historical selection
+        /// (default from config; 1 = newest-only).
+        #[arg(long = "archive-versions")]
+        archive_versions: Option<usize>,
+        /// Infer related endpoints absent from every bundle
+        /// (sibling verbs / twin methods / version twins) and verify
+        /// them live. Off unless --max-inferred is given too.
+        #[arg(long = "infer-related")]
+        infer_related: bool,
+        /// Max inferred endpoints stored per scan (0 = off).
+        #[arg(long = "max-inferred")]
+        max_inferred: Option<usize>,
         /// Skip PII hunting in JS/text (emails/phones/cards/SSN/IBAN/IPs).
         #[arg(long)]
         no_pii: bool,
+        /// Skip writing versions.json/versions.md beside report.json
+        /// (config recon.emit_version_history defaults to true).
+        #[arg(long = "no-version-history")]
+        no_version_history: bool,
         /// Opt-in live validation of classified credentials against
         /// read-only provider identity endpoints (GitHub/Stripe/Slack/…).
         /// Client-safe keys and PII are never sent.
@@ -112,6 +136,10 @@ enum Commands {
         b: String,
         #[arg(long, default_value = "md")]
         format: String,
+        /// Also summarize each scan's version history (versions.json)
+        /// when present; missing history is noted, never fatal.
+        #[arg(long)]
+        history: bool,
     },
     /// List scans.
     Scans,
@@ -227,7 +255,12 @@ async fn main() -> Result<()> {
             arquivo,
             commoncrawl,
             archive_max,
+            archive_rank,
+            archive_versions,
+            infer_related,
+            max_inferred,
             no_pii,
+            no_version_history,
             verify_secrets,
             max_secret_verifications,
             scope,
@@ -275,10 +308,32 @@ async fn main() -> Result<()> {
                 options.archive_max_snapshots = value;
                 options.archive_discovery_size = value.saturating_mul(2).max(value).max(1);
             }
+            if let Some(v) = archive_rank {
+                options.historical_ranking = v;
+            }
+            if let Some(v) = archive_versions {
+                options.historical_versions_per_url = v;
+            }
+            // Same posture as --archive-max: the enable flag only
+            // gates generation, the budget only sizes it. Either one
+            // alone keeps inference off (flag false, or budget 0).
+            if infer_related {
+                options.infer_related_endpoints = true;
+            }
+            if let Some(v) = max_inferred {
+                options.max_inferred_endpoints = v;
+            }
             // --no-pii is an explicit opt-out; without it the config
             // default (scan_pii) is honored rather than forced on.
             if no_pii {
                 options.scan_pii = false;
+            }
+            // Same opt-out posture for the versions artifact: reports
+            // read config.recon.emit_version_history directly, so the
+            // flag must mutate the config handed to the engine (and
+            // to the post-scan report_path lookup).
+            if no_version_history {
+                config.recon.emit_version_history = false;
             }
             if verify_secrets {
                 options.verify_secrets = true;
@@ -417,11 +472,16 @@ async fn main() -> Result<()> {
             let path = report::write_reports(&store, id, &config)?;
             println!("{}", path.display());
         }
-        Commands::Diff { a, b, format } => {
+        Commands::Diff {
+            a,
+            b,
+            format,
+            history,
+        } => {
             let a = parse_uuid(&a)?;
             let b = parse_uuid(&b)?;
             let store = Store::open(&config.db_path())?;
-            print_diff(&store, a, b, &format)?;
+            print_diff(&store, &config.scans_dir(), a, b, &format, history)?;
         }
         Commands::Scans => {
             let store = Store::open(&config.db_path())?;
@@ -656,7 +716,279 @@ fn parse_snapshot(text: &str, target: Option<&str>) -> Result<ScanSnapshot> {
     })
 }
 
-fn print_diff(store: &Store, a: Uuid, b: Uuid, format: &str) -> Result<()> {
+/// Max normalized paths listed in the cross-scan history section;
+/// the total count is always shown.
+const HISTORY_CROSS_SCAN_CAP: usize = 20;
+
+/// Loadings for one scan's `versions.json` history artifact.
+enum HistoryLoad {
+    /// Parsed document (as generic JSON; the lib type is
+    /// Serialize-only, and diff only reads a stable subset).
+    Present(serde_json::Value),
+    /// Missing or unparseable: `reason` says which.
+    Missing { reason: String },
+}
+
+/// Read + parse `scans_dir/<scan_id>/versions.json`. Never errors:
+/// a missing/unparseable file yields [`HistoryLoad::Missing`] so
+/// `--history` degrades to a note instead of failing the diff.
+fn load_history(scans_dir: &Path, scan_id: Uuid) -> HistoryLoad {
+    let path = scans_dir.join(scan_id.to_string()).join("versions.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) if value.is_object() => HistoryLoad::Present(value),
+            Ok(_) => HistoryLoad::Missing {
+                reason: "versions.json is not a JSON object".to_string(),
+            },
+            Err(err) => HistoryLoad::Missing {
+                reason: format!("versions.json is unparseable ({err})"),
+            },
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HistoryLoad::Missing {
+            reason: "no versions.json found".to_string(),
+        },
+        Err(err) => HistoryLoad::Missing {
+            reason: format!("versions.json could not be read ({err})"),
+        },
+    }
+}
+
+/// Count `kind` values in a change array, returning a
+/// `BTreeMap` so rendering order is deterministic.
+fn kind_counts(changes: &[serde_json::Value]) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for change in changes {
+        if let Some(kind) = change.get("kind").and_then(|k| k.as_str()) {
+            *counts.entry(kind.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// `"kind=n, kind2=m"` summary for a change-count map.
+fn format_kind_counts(counts: &BTreeMap<String, usize>) -> String {
+    if counts.is_empty() {
+        return "none".to_string();
+    }
+    counts
+        .iter()
+        .map(|(kind, n)| format!("{kind}={n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Distinct endpoint `normalized` paths mentioned anywhere in a
+/// history document (timeline changes + unattributed rows).
+fn history_normalized_set(doc: &serde_json::Value) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if let Some(timelines) = doc.get("timelines").and_then(|t| t.as_array()) {
+        for tl in timelines {
+            if let Some(changes) = tl.get("endpoint_changes").and_then(|c| c.as_array()) {
+                for change in changes {
+                    if let Some(normalized) = change.get("normalized").and_then(|n| n.as_str()) {
+                        set.insert(normalized.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(eps) = doc
+        .get("unattributed")
+        .and_then(|u| u.get("endpoints"))
+        .and_then(|e| e.as_array())
+    {
+        for ep in eps {
+            if let Some(normalized) = ep.get("normalized").and_then(|n| n.as_str()) {
+                set.insert(normalized.to_string());
+            }
+        }
+    }
+    set
+}
+
+/// JSON summary of one scan's history for `--format json`: per-timeline
+/// group key, version labels, and endpoint/secret change counts by
+/// kind. `None` (missing/unparseable) serializes as `null` upstream.
+fn history_summary_json(doc: &serde_json::Value) -> serde_json::Value {
+    let timelines = doc
+        .get("timelines")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let timelines_json: Vec<serde_json::Value> = timelines
+        .iter()
+        .map(|tl| {
+            let group_key = tl
+                .get("group_key")
+                .and_then(|g| g.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let versions: Vec<String> = tl
+                .get("versions")
+                .and_then(|v| v.as_array())
+                .map(|vers| {
+                    vers.iter()
+                        .filter_map(|v| v.get("timestamp").and_then(|t| t.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let endpoint_changes = tl
+                .get("endpoint_changes")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let secret_changes = tl
+                .get("secret_changes")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
+            serde_json::json!({
+                "group_key": group_key,
+                "versions": versions,
+                "endpoint_changes_by_kind": kind_counts(&endpoint_changes),
+                "endpoint_change_count": endpoint_changes.len(),
+                "secret_changes_by_kind": kind_counts(&secret_changes),
+                "secret_change_count": secret_changes.len(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "timelines": timelines_json })
+}
+
+/// Markdown history section for `--history` (md format): per-scan
+/// timeline summaries (after the base sections), then the cross-scan
+/// endpoints present in B's history but not A's. Missing scans get a
+/// note line naming `emit_version_history` and the base diff stands.
+fn render_history_markdown(out: &mut String, label: &str, scan_id: Uuid, load: &HistoryLoad) {
+    match load {
+        HistoryLoad::Present(doc) => {
+            let _ = writeln!(out, "\n## Version history — scan {label} (`{scan_id}`)");
+            let timelines = doc
+                .get("timelines")
+                .and_then(|t| t.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if timelines.is_empty() {
+                let _ = writeln!(out, "\n(no version timelines recorded)");
+                return;
+            }
+            for tl in &timelines {
+                let group_key = tl
+                    .get("group_key")
+                    .and_then(|g| g.as_str())
+                    .unwrap_or_default();
+                let versions: Vec<String> = tl
+                    .get("versions")
+                    .and_then(|v| v.as_array())
+                    .map(|vers| {
+                        vers.iter()
+                            .filter_map(|v| v.get("timestamp").and_then(|t| t.as_str()))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let endpoint_changes = tl
+                    .get("endpoint_changes")
+                    .and_then(|c| c.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let secret_changes = tl
+                    .get("secret_changes")
+                    .and_then(|c| c.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = writeln!(out, "\n### `{group_key}`");
+                let _ = writeln!(
+                    out,
+                    "- versions ({}): {}",
+                    versions.len(),
+                    versions.join(", ")
+                );
+                let _ = writeln!(
+                    out,
+                    "- endpoint changes ({}): {}",
+                    endpoint_changes.len(),
+                    format_kind_counts(&kind_counts(&endpoint_changes))
+                );
+                let _ = writeln!(
+                    out,
+                    "- secret changes ({}): {}",
+                    secret_changes.len(),
+                    format_kind_counts(&kind_counts(&secret_changes))
+                );
+            }
+        }
+        HistoryLoad::Missing { reason } => {
+            let _ = writeln!(out, "\n## Version history — scan {label} (`{scan_id}`)\n");
+            let _ = writeln!(
+                out,
+                "_no version history for scan {label} ({scan_id}): {reason} \
+                 (run with recon.emit_version_history to emit versions.json)_"
+            );
+        }
+    }
+}
+
+/// Cross-scan history section: normalized endpoints present in B's
+/// history timelines but not A's ("new in B history"). Counts always
+/// shown; listing capped at [`HISTORY_CROSS_SCAN_CAP`].
+fn render_history_cross_scan(out: &mut String, history_a: &HistoryLoad, history_b: &HistoryLoad) {
+    let (HistoryLoad::Present(doc_a), HistoryLoad::Present(doc_b)) = (history_a, history_b) else {
+        let _ = writeln!(
+            out,
+            "\n## Version history — cross-scan\n\n\
+             _(skipped: both scans need versions.json)_"
+        );
+        return;
+    };
+    let set_a = history_normalized_set(doc_a);
+    let set_b = history_normalized_set(doc_b);
+    let new_in_b: Vec<&String> = set_b.difference(&set_a).collect();
+    let _ = writeln!(
+        out,
+        "\n## Version history — cross-scan\n\n\
+         Endpoints in B's history but not A's ({}):",
+        new_in_b.len()
+    );
+    for normalized in new_in_b.iter().take(HISTORY_CROSS_SCAN_CAP) {
+        let _ = writeln!(out, "- `{normalized}` (new in B history)");
+    }
+    if new_in_b.len() > HISTORY_CROSS_SCAN_CAP {
+        let _ = writeln!(
+            out,
+            "- _…and {} more ({} total)_",
+            new_in_b.len() - HISTORY_CROSS_SCAN_CAP,
+            new_in_b.len()
+        );
+    }
+}
+
+fn print_diff(
+    store: &Store,
+    scans_dir: &Path,
+    a: Uuid,
+    b: Uuid,
+    format: &str,
+    history: bool,
+) -> Result<()> {
+    print!("{}", render_diff(store, scans_dir, a, b, format, history)?);
+    Ok(())
+}
+
+/// Base scan-to-scan diff (endpoint set new/removed/changed), plus —
+/// when `history` is set — per-scan `versions.json` timeline summaries
+/// and a cross-scan history comparison. Returns the full output text;
+/// `history = false` output is byte-identical to the pre-`--history`
+/// command.
+fn render_diff(
+    store: &Store,
+    scans_dir: &Path,
+    a: Uuid,
+    b: Uuid,
+    format: &str,
+    history: bool,
+) -> Result<String> {
     let scan_a = store.load_scan(a)?.context("scan A not found")?;
     let scan_b = store.load_scan(b)?.context("scan B not found")?;
     let eps_a = store.endpoints_for_scan(a)?;
@@ -693,38 +1025,330 @@ fn print_diff(store: &Store, a: Uuid, b: Uuid, format: &str) -> Result<()> {
             ));
         }
     }
-    if format == "json" {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "a": scan_a.id,
-                "b": scan_b.id,
-                "new": new,
-                "removed": removed,
-                "changed": changed,
-            }))?
-        );
+    // History enrichment is additive and never fatal: missing or
+    // unparseable versions.json degrades to a note / null summary.
+    let (history_a, history_b) = if history {
+        (load_history(scans_dir, a), load_history(scans_dir, b))
     } else {
-        println!("# pscon diff\n");
-        println!(
+        (
+            HistoryLoad::Missing {
+                reason: String::new(),
+            },
+            HistoryLoad::Missing {
+                reason: String::new(),
+            },
+        )
+    };
+    let mut out = String::new();
+    if format == "json" {
+        let mut value = serde_json::json!({
+            "a": scan_a.id,
+            "b": scan_b.id,
+            "new": new,
+            "removed": removed,
+            "changed": changed,
+        });
+        if history {
+            let summary_a = match &history_a {
+                HistoryLoad::Present(doc) => history_summary_json(doc),
+                HistoryLoad::Missing { .. } => serde_json::Value::Null,
+            };
+            let summary_b = match &history_b {
+                HistoryLoad::Present(doc) => history_summary_json(doc),
+                HistoryLoad::Missing { .. } => serde_json::Value::Null,
+            };
+            value["history"] = serde_json::json!({ "a": summary_a, "b": summary_b });
+        }
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        let _ = writeln!(out, "# pscon diff\n");
+        let _ = writeln!(
+            out,
             "A: {} ({})\nB: {} ({})\n",
             scan_a.target, scan_a.id, scan_b.target, scan_b.id
         );
-        println!("## New endpoints ({})", new.len());
+        let _ = writeln!(out, "## New endpoints ({})", new.len());
         for (method, url) in &new {
-            println!("- `{method} {url}`");
+            let _ = writeln!(out, "- `{method} {url}`");
         }
-        println!("\n## Removed endpoints ({})", removed.len());
+        let _ = writeln!(out, "\n## Removed endpoints ({})", removed.len());
         for (method, url) in &removed {
-            println!("- `{method} {url}`");
+            let _ = writeln!(out, "- `{method} {url}`");
         }
-        println!("\n## Changed endpoints ({})", changed.len());
+        let _ = writeln!(out, "\n## Changed endpoints ({})", changed.len());
         for (key, old_role, new_role, old_priority, new_priority) in &changed {
-            println!(
+            let _ = writeln!(
+                out,
                 "- `{} {}` role {} -> {}, priority {:.2} -> {:.2}",
                 key.0, key.1, old_role, new_role, old_priority, new_priority
             );
         }
+        if history {
+            render_history_markdown(&mut out, "A", a, &history_a);
+            render_history_markdown(&mut out, "B", b, &history_b);
+            render_history_cross_scan(&mut out, &history_a, &history_b);
+        }
     }
-    Ok(())
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pscon::core::Endpoint;
+
+    /// Temp data dir with two scans (A: /api/items; B: /api/items +
+    /// /api/v2/orders/{id}/cancel) and hand-written versions.json
+    /// files matching the history.v1 shape. `with_a`/`with_b` control
+    /// which scans get a versions.json; `corrupt_b` writes garbage
+    /// instead of valid JSON for B.
+    fn fixture(with_a: bool, with_b: bool, corrupt_b: bool) -> (PathBuf, Store, Uuid, Uuid) {
+        let dir = std::env::temp_dir().join(format!("pscon-diff-history-test-{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let scans_dir = dir.join("scans");
+        let store = Store::open(&dir.join("pscon.db")).expect("store");
+        let scan_a = store.create_scan("https://example.test/").expect("scan A");
+        let scan_b = store.create_scan("https://example.test/").expect("scan B");
+        let mk_ep = |scan_id: Uuid, method: &str, normalized: &str| Endpoint {
+            id: Uuid::new_v4(),
+            scan_id,
+            method: method.into(),
+            url: format!("https://example.test{normalized}"),
+            normalized: normalized.into(),
+            path_template: normalized.into(),
+            params: Vec::new(),
+            source_asset: Some("https://example.test/app.js".into()),
+            origin: "live".into(),
+            archive_timestamp: None,
+            inferred_from: None,
+            source_line: None,
+            context: None,
+            role: "read".into(),
+            sensitivity: 0.5,
+            auth_required: None,
+            verify_safe: None,
+            priority: 0.5,
+            confidence: 0.5,
+            provider: "heuristic".into(),
+            discovered_at: chrono::Utc::now(),
+        };
+        store
+            .insert_endpoint(&mk_ep(scan_a.id, "GET", "/api/items"))
+            .expect("insert A endpoint");
+        store
+            .insert_endpoint(&mk_ep(scan_b.id, "GET", "/api/items"))
+            .expect("insert B endpoint 1");
+        store
+            .insert_endpoint(&mk_ep(scan_b.id, "POST", "/api/v2/orders/{id}/cancel"))
+            .expect("insert B endpoint 2");
+
+        let doc_a = serde_json::json!({
+            "schema_version": "1.0",
+            "scan_id": scan_a.id,
+            "generated_at": "2026-01-01T00:00:00Z",
+            "timelines": [{
+                "group_key": "https://example.test/app.js",
+                "versions": [
+                    {"timestamp": "20190101120000", "origin": "archive", "sha256": null, "size": 100},
+                    {"timestamp": "live", "origin": "live", "sha256": null, "size": 300},
+                ],
+                "endpoint_changes": [{
+                    "kind": "added", "method": "GET", "methods_before": [], "methods_after": ["GET"],
+                    "normalized": "/api/items", "path_template": "/api/items",
+                    "from_version": "20190101120000", "to_version": "live",
+                    "role_before": null, "role_after": "read",
+                }],
+                "secret_changes": [],
+            }],
+            "unattributed": {"endpoints": [], "secrets": []},
+        });
+        let doc_b = serde_json::json!({
+            "schema_version": "1.0",
+            "scan_id": scan_b.id,
+            "generated_at": "2026-01-01T00:00:00Z",
+            "timelines": [{
+                "group_key": "https://example.test/app.js",
+                "versions": [
+                    {"timestamp": "20190101120000", "origin": "archive", "sha256": null, "size": 100},
+                    {"timestamp": "20210101120000", "origin": "archive", "sha256": null, "size": 200},
+                    {"timestamp": "live", "origin": "live", "sha256": null, "size": 300},
+                ],
+                "endpoint_changes": [
+                    {
+                        "kind": "added", "method": "POST", "methods_before": [], "methods_after": ["POST"],
+                        "normalized": "/api/v2/orders/{id}/cancel", "path_template": "/api/v2/orders/{id}/cancel",
+                        "from_version": "20190101120000", "to_version": "20210101120000",
+                        "role_before": null, "role_after": "write",
+                    },
+                    {
+                        "kind": "removed", "method": "POST", "methods_before": ["POST"], "methods_after": [],
+                        "normalized": "/api/v2/orders/{id}/cancel", "path_template": "/api/v2/orders/{id}/cancel",
+                        "from_version": "20210101120000", "to_version": null,
+                        "role_before": "write", "role_after": null,
+                    },
+                ],
+                "secret_changes": [{
+                    "kind": "persisted", "rule_id": "stripe_secret",
+                    "masked_value": "sk_live…1234", "exposure_class": "live_credential",
+                    "first_seen": "20210101120000", "last_seen": "live",
+                }],
+            }],
+            "unattributed": {"endpoints": [], "secrets": []},
+        });
+        if with_a {
+            let d = scans_dir.join(scan_a.id.to_string());
+            std::fs::create_dir_all(&d).expect("scan A dir");
+            std::fs::write(
+                d.join("versions.json"),
+                serde_json::to_string_pretty(&doc_a).unwrap(),
+            )
+            .expect("write A versions.json");
+        }
+        if with_b {
+            let d = scans_dir.join(scan_b.id.to_string());
+            std::fs::create_dir_all(&d).expect("scan B dir");
+            let text = if corrupt_b {
+                "{not json".to_string()
+            } else {
+                serde_json::to_string_pretty(&doc_b).unwrap()
+            };
+            std::fs::write(d.join("versions.json"), text).expect("write B versions.json");
+        }
+        (dir, store, scan_a.id, scan_b.id)
+    }
+
+    #[test]
+    fn diff_history_shows_timelines_and_cross_scan() {
+        let (dir, store, a, b) = fixture(true, true, false);
+        let out = render_diff(&store, &dir.join("scans"), a, b, "md", true).expect("render diff");
+        // Base sections still present.
+        assert!(out.contains("## New endpoints (1)"), "{out}");
+        assert!(out.contains("/api/v2/orders/{id}/cancel"), "{out}");
+        // Per-scan timeline summaries: group key + version labels + counts.
+        assert!(
+            out.contains("https://example.test/app.js"),
+            "group key:\n{out}"
+        );
+        assert!(out.contains("20190101120000"), "version label:\n{out}");
+        assert!(
+            out.contains("endpoint changes (2): added=1, removed=1"),
+            "endpoint counts:\n{out}"
+        );
+        assert!(
+            out.contains("secret changes (1): persisted=1"),
+            "secret counts:\n{out}"
+        );
+        // Cross-scan: endpoint only in B history.
+        assert!(
+            out.contains("(new in B history)"),
+            "cross-scan section:\n{out}"
+        );
+        assert!(
+            out.contains("`/api/v2/orders/{id}/cancel` (new in B history)"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_history_missing_file_notes_and_keeps_base() {
+        let (dir, store, a, b) = fixture(false, false, false);
+        let out = render_diff(&store, &dir.join("scans"), a, b, "md", true).expect("render diff");
+        assert!(
+            out.contains("## New endpoints (1)"),
+            "base diff printed:\n{out}"
+        );
+        assert!(
+            out.contains("no version history for scan A"),
+            "missing-A note:\n{out}"
+        );
+        assert!(
+            out.contains("no version history for scan B"),
+            "missing-B note:\n{out}"
+        );
+        assert!(
+            out.contains("emit_version_history"),
+            "hint names the config knob:\n{out}"
+        );
+        assert!(
+            out.contains("skipped: both scans need versions.json"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_history_corrupt_file_notes_and_keeps_base() {
+        let (dir, store, a, b) = fixture(true, true, true);
+        let out = render_diff(&store, &dir.join("scans"), a, b, "md", true).expect("render diff");
+        assert!(
+            out.contains("## New endpoints (1)"),
+            "base diff printed:\n{out}"
+        );
+        assert!(
+            out.contains("https://example.test/app.js"),
+            "A timeline still shown:\n{out}"
+        );
+        assert!(
+            out.contains("no version history for scan B"),
+            "corrupt-B note:\n{out}"
+        );
+        assert!(out.contains("unparseable"), "corrupt reason:\n{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_history_json_adds_history_key_only() {
+        let (dir, store, a, b) = fixture(true, false, false);
+        let plain =
+            render_diff(&store, &dir.join("scans"), a, b, "json", false).expect("plain json");
+        let plain_value: serde_json::Value = serde_json::from_str(&plain).expect("plain parses");
+        assert!(
+            plain_value.get("history").is_none(),
+            "no history key without flag: {plain}"
+        );
+
+        let rich =
+            render_diff(&store, &dir.join("scans"), a, b, "json", true).expect("history json");
+        let value: serde_json::Value = serde_json::from_str(&rich).expect("parses");
+        // Existing keys unchanged.
+        assert_eq!(value["a"], plain_value["a"]);
+        assert_eq!(value["b"], plain_value["b"]);
+        assert_eq!(value["new"], plain_value["new"]);
+        assert_eq!(value["removed"], plain_value["removed"]);
+        assert_eq!(value["changed"], plain_value["changed"]);
+        // History key: A summary present, B null (file missing).
+        let hist_a = &value["history"]["a"];
+        assert_eq!(
+            hist_a["timelines"][0]["group_key"],
+            "https://example.test/app.js"
+        );
+        assert_eq!(
+            hist_a["timelines"][0]["versions"],
+            serde_json::json!(["20190101120000", "live"])
+        );
+        assert_eq!(
+            hist_a["timelines"][0]["endpoint_changes_by_kind"]["added"],
+            1
+        );
+        assert!(
+            value["history"]["b"].is_null(),
+            "missing B history is null: {value}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_without_history_is_byte_identical_to_legacy() {
+        let (dir, store, a, b) = fixture(true, true, false);
+        let md = render_diff(&store, &dir.join("scans"), a, b, "md", false).expect("md");
+        let expected_md = format!(
+            "# pscon diff\n\nA: https://example.test/ ({a})\nB: https://example.test/ ({b})\n\n\
+             ## New endpoints (1)\n- `POST /api/v2/orders/{{id}}/cancel`\n\
+             \n## Removed endpoints (0)\n\n## Changed endpoints (0)\n"
+        );
+        assert_eq!(md, expected_md);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

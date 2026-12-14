@@ -174,7 +174,7 @@ pscon bridge serve            Local WebSocket/HTTP bridge
 pscon bridge token            Print the extension bridge token
 pscon ingest <file>           Import a pscon snapshot or raw JSner export
 pscon report <scan-id>        Regenerate reports
-pscon diff <a> <b>            Compare two scans
+pscon diff <a> <b>            Compare two scans (--history: version-history summaries)
 pscon scans                   List recent scans
 pscon decisions test          Show providers and key availability
 pscon decisions setup-laya    Create the Python 3.12 Laya venv
@@ -202,8 +202,29 @@ pscon scan https://example.com --archive --archive-max 10 --no-decisions
 
 # Also query Arquivo.pt and Common Crawl. All enabled historical sources
 # share the single --archive-max cap; findings carry a per-source origin
-# label (archive / arquivo / commoncrawl):
+# label (archive / arquivo / commoncrawl). Candidates from all sources
+# are merged, deduped, and ranked by a quality score (recency, JS
+# certainty, path quality) before fetching; fetched payloads pass a
+# content gate (HTML/JSON/error bodies captured as .js are rejected
+# before hunting) and only payloads actually hunted consume the cap:
 pscon scan https://example.com --arquivo --commoncrawl --archive-max 10 --no-decisions
+
+# Ranking strategy: --archive-rank scored|newest (config
+# recon.historical_ranking, default "scored"). "newest" restores the
+# legacy per-source sequential newest-first hunt as a rollback:
+pscon scan https://example.com --archive --archive-rank newest --no-decisions
+
+# Distinct versions kept per URL: --archive-versions <n> (config
+# recon.historical_versions_per_url, default 2) keeps up to n distinct
+# digests per URL group:
+pscon scan https://example.com --archive --archive-versions 3 --no-decisions
+
+# Related-endpoint inference is OFF by default (config
+# recon.infer_related_endpoints=false, recon.max_inferred_endpoints=0);
+# both flags together enable it. Endpoints absent from every bundle are
+# inferred, verified live with safe methods only (GET conversion), and
+# stored with an inferred:<rule> provider plus evidence chain:
+pscon scan https://example.com --infer-related --max-inferred 10 --no-decisions
 
 # Also validate classified credentials live (read-only provider checks;
 # client-safe keys and PII are never sent):
@@ -211,6 +232,13 @@ pscon scan https://example.com --archive --verify-secrets --no-decisions
 
 # Disable PII hunting:
 pscon scan https://example.com --no-pii
+
+# Every report also writes versions.json (+ versions.md) beside
+# report.json: per-URL-group version timelines with endpoint/secret
+# change events between captures (masked secret values only, safe to
+# share with AI providers). Opt out with --no-version-history or
+# recon.emit_version_history = false:
+pscon scan https://example.com --archive --no-version-history --no-decisions
 ```
 
 ## Configuration

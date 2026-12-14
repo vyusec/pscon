@@ -46,7 +46,28 @@ are parsed and hunted with the same engines as live assets. Findings carry a
 per-source `origin` label (`archive`, `arquivo`, or `commoncrawl`), the
 capture timestamp, and the original URL. The original URL must still be in
 scope; only the pinned provider hosts below are contacted outside the target
-scope. Caps: `--archive-max <n>` (default 25) is a **single shared cap**
+scope. Selection policy: candidates from **all** enabled sources are merged,
+deduped by (cache-buster-stripped URL group, digest), and ranked by a single
+quality score (`rank_candidates`: recency, JS-mime/extension certainty, path
+quality, capture frequency, digest-group size; up to
+`recon.historical_versions_per_url` distinct digests (default 2) per URL
+group retained) before any fetch, so the shared cap is spent by
+global rank rather than source order. Every fetched payload passes a content
+gate (`classify_payload`): markup, pure-JSON, empty, or binary bodies
+captured as `.js` are rejected before hunting, and the
+`--archive-max` cap counts only snapshots actually hunted — rejected or
+empty payloads never consume it. Historical hunting itself (and with it
+the payload gate) is opt-in per source, and related-endpoint inference
+is separately opt-in (`recon.infer_related_endpoints = false` by
+default). When inference is enabled, candidates absent from every bundle
+are probed only with safe methods — non-safe methods are converted to
+GET — under the shared verification budget and the same scope checks as
+observed endpoints; `versions.json` remains masked-only (endpoint paths,
+priorities, and masked secret values — raw values never leave memory).
+Set `recon.historical_ranking = "newest"`
+(or `--archive-rank newest`) to restore the legacy per-source sequential
+newest-first hunt; unknown values warn and fall back to `"scored"`.
+Caps: `--archive-max <n>` (default 25) is a **single shared cap**
 across all enabled historical sources, plus `--archive-from-year` /
 `--archive-to-year` via config. A provider that is unreachable or returns an
 error degrades gracefully: pscon logs a warning and continues with the
@@ -54,8 +75,10 @@ remaining sources. Providers receive only the pscon user-agent and target
 host queries — no credentials, cookies, or scan data are sent to them.
 
 - **Wayback / archive.org** (`--archive` or `recon.archive_enabled = true`):
-  queries the Wayback CDX API on `web.archive.org` for `.js` captures,
-  fetches the newest snapshot per unique file (digest-deduped). Only
+  queries the Wayback CDX API on `web.archive.org` for `.js` captures and
+  fetches them in scored rank order (see selection policy above; up to
+  `recon.historical_versions_per_url` distinct digests (default 2) per URL
+  group are retained, identical content is fetched once across sources). Only
   `web.archive.org` itself is contacted outside the target scope.
 - **Arquivo.pt** (`--arquivo` or `recon.arquivo_enabled = true`): queries the
   Arquivo.pt text-search API and replays captures via the `id_` replay form
@@ -100,6 +123,10 @@ are ever sent to a provider identity endpoint.
 
 - Secret values are masked in storage, reports, and cloud decision requests.
 - Raw secret values are not stored by default.
+- The cross-version history artifact (`versions.json`/`versions.md`, gated by
+  `recon.emit_version_history`, on by default) contains endpoint paths,
+  priorities, and **masked** secret values only — safe to share with AI
+  providers; raw values never leave memory.
 - Validation is opt-in and intended for safe, non-destructive provider checks.
 
 ## Local bridge

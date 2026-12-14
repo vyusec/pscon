@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pscon::core::model::{Finding, ORIGIN_ARCHIVE, ORIGIN_LIVE, SecretFinding};
+use pscon::core::model::{Finding, ORIGIN_ARCHIVE, ORIGIN_LIVE, ScanSnapshot, SecretFinding};
 use pscon::core::{Config, Scope, Store};
 use pscon::engine::hunter;
 use pscon::engine::sources::arquivo::ArquivoClient;
@@ -390,6 +390,7 @@ struct FakeSource {
     texts: HashMap<String, String>,
     fail_urls: HashSet<String>,
     fetched: Arc<Mutex<Vec<String>>>,
+    discover_calls: Arc<AtomicUsize>,
 }
 
 impl FakeSource {
@@ -400,6 +401,7 @@ impl FakeSource {
             texts: HashMap::new(),
             fail_urls: HashSet::new(),
             fetched: Arc::new(Mutex::new(Vec::new())),
+            discover_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
     fn snap(&mut self, ts: &str, url: &str, digest: Option<&str>) {
@@ -409,6 +411,8 @@ impl FakeSource {
             original_url: url.to_string(),
             digest: digest.map(str::to_string),
             status: 200,
+            mime_is_js: true,
+            has_js_extension: true,
         });
     }
     fn text(&mut self, url: &str, body: &str) {
@@ -419,6 +423,9 @@ impl FakeSource {
     }
     fn fetched_urls(&self) -> Vec<String> {
         self.fetched.lock().expect("fetched lock").clone()
+    }
+    fn discover_call_count(&self) -> usize {
+        self.discover_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -433,7 +440,9 @@ impl HistoricalSource for FakeSource {
         max_snapshots: usize,
         _from_year: u32,
         _to_year: u32,
+        _versions_per_url: usize,
     ) -> anyhow::Result<Vec<SourceSnapshot>> {
+        self.discover_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .snaps
             .iter()
@@ -463,6 +472,7 @@ impl HistoricalSource for FakeSource {
 /// When Staff's scan gains a real injection seam, replace this harness
 /// with a ScanEngine-level test (see summary "seams needed").
 struct HuntOutcome {
+    #[allow(dead_code)] // mirror harness return shape; scope test reads hunted only
     findings: Vec<SecretFinding>,
     hunted: usize,
 }
@@ -477,7 +487,7 @@ async fn hunt_multi_source(
     let mut secrets: HashMap<String, SecretFinding> = HashMap::new();
     let mut hunted = 0usize;
     'outer: for source in sources {
-        let snaps = match source.discover_js(target, discovery_size, 0, 0).await {
+        let snaps = match source.discover_js(target, discovery_size, 0, 0, 2).await {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -559,10 +569,116 @@ fn fetched_union(sources: &[Arc<FakeSource>]) -> Vec<String> {
     out
 }
 
+/// Drive the PRODUCTION ScanEngine (run_snapshot seam +
+/// `historical_sources_override`) with fake sources. Unlike
+/// `hunt_multi_source` above (a local mirror of the old sequential
+/// loop, kept for the scope test), this exercises the real
+/// `hunt_historical`: discover-all-first, global ranking, shared cap.
+async fn hunt_via_engine(
+    sources: Vec<Arc<dyn HistoricalSource>>,
+    target: &Url,
+    cap: usize,
+    discovery_size: usize,
+    tag: &str,
+) -> (Vec<SecretFinding>, Uuid) {
+    hunt_via_engine_ranked(sources, target, cap, discovery_size, "scored", tag).await
+}
+
+async fn hunt_via_engine_ranked(
+    sources: Vec<Arc<dyn HistoricalSource>>,
+    target: &Url,
+    cap: usize,
+    discovery_size: usize,
+    historical_ranking: &str,
+    tag: &str,
+) -> (Vec<SecretFinding>, Uuid) {
+    let dir = tmpdir(tag);
+    let config = test_config(&dir);
+    let store = Store::open(&dir.join("pscon.db")).expect("store");
+    let engine = ScanEngine::new(
+        config.clone(),
+        store.clone(),
+        pscon::core::EventBus::new(64),
+    );
+    let mut opts = test_opts(&config);
+    opts.archive_max_snapshots = cap;
+    opts.archive_discovery_size = discovery_size;
+    opts.historical_ranking = historical_ranking.to_string();
+    opts.historical_sources_override = Some(sources);
+    // Empty snapshot: no live crawl / well-known fetches can interleave;
+    // only the historical phase runs, against the fakes.
+    let snapshot = ScanSnapshot {
+        target: target.to_string(),
+        page_url: target.to_string(),
+        title: None,
+        html: None,
+        resources: Vec::new(),
+        network: Vec::new(),
+        inline_scripts: Vec::new(),
+        storage_keys: Vec::new(),
+        extension_version: None,
+        captured_at: chrono::Utc::now(),
+    };
+    let record = engine
+        .run_snapshot(snapshot, opts)
+        .await
+        .expect("engine scan completes");
+    let findings = store.secrets_for_scan(record.id).expect("secrets");
+    (findings, record.id)
+}
+
+async fn hunt_via_engine_ranked_versions(
+    sources: Vec<Arc<dyn HistoricalSource>>,
+    target: &Url,
+    cap: usize,
+    discovery_size: usize,
+    versions_per_url: usize,
+    tag: &str,
+) -> (Vec<SecretFinding>, Uuid) {
+    let dir = tmpdir(tag);
+    let config = test_config(&dir);
+    let store = Store::open(&dir.join("pscon.db")).expect("store");
+    let engine = ScanEngine::new(
+        config.clone(),
+        store.clone(),
+        pscon::core::EventBus::new(64),
+    );
+    let mut opts = test_opts(&config);
+    opts.archive_max_snapshots = cap;
+    opts.archive_discovery_size = discovery_size;
+    opts.historical_versions_per_url = versions_per_url;
+    opts.historical_sources_override = Some(sources);
+    // Empty snapshot: no live crawl / well-known fetches can interleave;
+    // only the historical phase runs, against the fakes.
+    let snapshot = ScanSnapshot {
+        target: target.to_string(),
+        page_url: target.to_string(),
+        title: None,
+        html: None,
+        resources: Vec::new(),
+        network: Vec::new(),
+        inline_scripts: Vec::new(),
+        storage_keys: Vec::new(),
+        extension_version: None,
+        captured_at: chrono::Utc::now(),
+    };
+    let record = engine
+        .run_snapshot(snapshot, opts)
+        .await
+        .expect("engine scan completes");
+    let findings = store.secrets_for_scan(record.id).expect("secrets");
+    (findings, record.id)
+}
+
 fn test_config(data_dir: &Path) -> Config {
     let mut config = Config::default();
     config.general.data_dir = Some(data_dir.to_path_buf());
     config.general.timeout_secs = 30;
+    // Sequential batches: cap assertions (which candidates get
+    // FETCHED, not just hunted) are only deterministic at
+    // concurrency 1 — with the default 16 the whole pool launches
+    // in one batch before any cap check runs.
+    config.general.concurrency = 1;
     config.recon.rate_limit_per_host_ms = 0;
     config.recon.verify = false;
     config.decisions.enabled = false;
@@ -586,6 +702,9 @@ fn test_opts(config: &Config) -> ScanOptions {
 async fn multi_source_shared_success_cap_failures_do_not_consume() {
     let js = fake_js_with_secret();
     let mut a = FakeSource::new("arquivo");
+    // All arquivo snaps share one timestamp so the scored order is
+    // decided by URL tiebreak (a1<a2<a3) — recency would otherwise
+    // let the 2025 commoncrawl snaps outrank them (see below).
     a.snap("20240101000000", "https://example.test/a1.js", Some("DA1"));
     a.snap("20240101000000", "https://example.test/a2.js", Some("DA2"));
     a.snap("20240101000000", "https://example.test/a3.js", Some("DA3"));
@@ -594,23 +713,87 @@ async fn multi_source_shared_success_cap_failures_do_not_consume() {
     a.text("https://example.test/a3.js", &js);
     a.fail("https://example.test/a1.js"); // must NOT consume the cap
     let mut c = FakeSource::new("commoncrawl");
-    c.snap("20251014220259", "https://example.test/c1.js", Some("DC1"));
-    c.snap("20251014220259", "https://example.test/c2.js", Some("DC2"));
+    // Same timestamp as arquivo: ranked after a1..a3 on the URL
+    // tiebreak, so cap 2 = a2+a3 successes (a1 failure free) and
+    // c1/c2 are never fetched despite being discovered.
+    c.snap("20240101000000", "https://example.test/c1.js", Some("DC1"));
+    c.snap("20240101000000", "https://example.test/c2.js", Some("DC2"));
     c.text("https://example.test/c1.js", &js);
     c.text("https://example.test/c2.js", &js);
     let (a, c) = (Arc::new(a), Arc::new(c));
     let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _, c.clone() as _];
     let target = Url::parse("https://example.test/").unwrap();
-    let scope = Scope::from_target(&target);
-    // Cap 2: a1 fails (free), a2 hunts (1), a3 hunts (2) → c1/c2 never fetched.
-    let out = hunt_multi_source(&sources, &target, &scope, 2, 6).await;
-    assert_eq!(out.hunted, 2, "two successful hunts under cap 2");
-    let fetched = fetched_union(&[a, c]);
-    assert!(fetched.contains(&"https://example.test/a1.js".to_string()));
-    assert!(fetched.contains(&"https://example.test/a2.js".to_string()));
+    // Discovery 6 (3 arquivo + 2 cc snaps available); cap 2.
+    // Phase A discovers EVERY source before any fetch. Scored order
+    // (all same timestamp, URL tiebreak): a1,a2,a3,c1,c2. Fairness
+    // floor then promotes each source's head: a1 (arquivo), c1
+    // (commoncrawl) first. Fetch sequence: a1 (fails free), c1
+    // (hunted 1), a2 (hunted 2 = cap) => a3/c2 never fetched.
+    let (_findings, _id) = hunt_via_engine(sources, &target, 2, 6, "multi-source-cap").await;
+    let fetched = fetched_union(&[a.clone(), c.clone()]);
     assert!(
-        !fetched.contains(&"https://example.test/c1.js".to_string()),
-        "cap reached: later source must not be fetched: {fetched:?}"
+        fetched.contains(&"https://example.test/a1.js".to_string()),
+        "a1 attempted (fails free): {fetched:?}"
+    );
+    assert!(
+        fetched.contains(&"https://example.test/a2.js".to_string()),
+        "a2 fetched (fills cap after c1): {fetched:?}"
+    );
+    assert!(
+        !fetched.contains(&"https://example.test/a3.js".to_string()),
+        "a3 behind the fairness-promoted c1: {fetched:?}"
+    );
+    assert!(
+        fetched.contains(&"https://example.test/c1.js".to_string()),
+        "fairness floor: commoncrawl head fetched before arquivo tail: {fetched:?}"
+    );
+    assert!(
+        !fetched.contains(&"https://example.test/c2.js".to_string()),
+        "cap reached: c2 must not be fetched: {fetched:?}"
+    );
+    assert_eq!(
+        c.discover_call_count(),
+        1,
+        "Phase A must discover commoncrawl before fetching; got {}",
+        c.discover_call_count()
+    );
+}
+
+#[tokio::test]
+async fn global_ranking_prefers_substantive_over_newest_junk() {
+    // Phase 2 Task 6: global scored ranking beats recency. Arquivo
+    // offers only the newest __utm.js tracker (2026, junk path);
+    // archive offers an older substantive hashed bundle (2021).
+    // Cap 1 must fetch the archive bundle, NOT the tracker —
+    // under legacy sequential+newest, arquivo-first would win.
+    // Source vec puts arquivo FIRST (dispatch order would not save
+    // this: arquivo precedes nothing here, tracker would fetch).
+    let js = fake_js_with_secret();
+    let tracker_url = "https://example.test/__utm.js";
+    let bundle_url = "https://example.test/js/main.a1b2c3d4.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20260101120000", tracker_url, Some("DTRACKER"));
+    a.text(tracker_url, &js);
+    let mut arc = FakeSource::new("archive");
+    arc.snap("20210101120000", bundle_url, Some("DBUNDLE"));
+    arc.text(bundle_url, &js);
+    let (a, arc) = (Arc::new(a), Arc::new(arc));
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _, arc.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (_findings, _id) = hunt_via_engine(sources, &target, 1, 4, "global-ranking").await;
+    let fetched = fetched_union(&[a.clone(), arc.clone()]);
+    assert!(
+        fetched.contains(&bundle_url.to_string()),
+        "substantive older bundle must win cap 1: {fetched:?}"
+    );
+    assert!(
+        !fetched.contains(&tracker_url.to_string()),
+        "newest junk tracker must NOT be fetched under cap 1: {fetched:?}"
+    );
+    assert_eq!(
+        a.discover_call_count(),
+        1,
+        "arquivo discovered in Phase A even though its tracker lost"
     );
 }
 
@@ -647,46 +830,50 @@ async fn multi_source_scope_filter_before_fetch() {
 }
 
 #[tokio::test]
-async fn multi_source_same_secret_two_origins_two_findings() {
-    // Same secret, same file, two sources → two findings with distinct
-    // origins (arquivo vs commoncrawl). Same source twice → one.
+async fn multi_source_cross_source_dedupe_fetches_once() {
+    // Phase 2 Task 6 (decision D2): identical (url group, digest)
+    // captured by two sources is fetched ONCE, from the winning
+    // source. Both fakes carry the same url+digest with the same
+    // text/secret; arquivo beats commoncrawl under SOURCE_PRIORITY
+    // (archive > arquivo > commoncrawl) and under the test vec order
+    // [arquivo, commoncrawl] — either way origem arquivo wins.
     let js = fake_js_with_secret();
     let url = "https://example.test/app.js";
     let mut a = FakeSource::new("arquivo");
-    a.snap("20240101000000", url, Some("DA"));
-    a.snap("20250101000000", url, Some("DA2")); // same source, same file again
+    a.snap("20240101000000", url, Some("SAME_DIGEST"));
     a.text(url, &js);
     let mut c = FakeSource::new("commoncrawl");
-    c.snap("20251014220259", url, Some("DC"));
+    c.snap("20240101000000", url, Some("SAME_DIGEST"));
     c.text(url, &js);
     let (a, c) = (Arc::new(a), Arc::new(c));
     let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _, c.clone() as _];
     let target = Url::parse("https://example.test/").unwrap();
-    let scope = Scope::from_target(&target);
-    let out = hunt_multi_source(&sources, &target, &scope, 10, 10).await;
-    let stripe: Vec<&SecretFinding> = out
-        .findings
+    let (findings, _id) = hunt_via_engine(sources, &target, 10, 10, "multi-source-dedupe").await;
+    let stripe: Vec<&SecretFinding> = findings
         .iter()
         .filter(|f| f.rule_id == "stripe_secret")
         .collect();
     assert_eq!(
         stripe.len(),
-        2,
-        "one finding per distinct origin: {:?}",
+        1,
+        "identical content fetched once => one finding: {:?}",
         stripe.iter().map(|f| &f.origin).collect::<Vec<_>>()
     );
-    let mut origins: Vec<&str> = stripe.iter().map(|f| f.origin.as_str()).collect();
-    origins.sort();
-    assert_eq!(origins, vec!["arquivo", "commoncrawl"]);
-    // Provenance fields carry through.
-    for f in &stripe {
-        assert_eq!(f.original_url.as_deref(), Some(url));
-        assert!(
-            f.archive_timestamp
-                .as_deref()
-                .is_some_and(|t| !t.is_empty())
-        );
-    }
+    assert_eq!(stripe[0].origin, "arquivo", "arquivo wins over commoncrawl");
+    assert_eq!(stripe[0].original_url.as_deref(), Some(url));
+    let fetched = fetched_union(&[a.clone(), c.clone()]);
+    assert_eq!(fetched.len(), 1, "exactly one fetch: {fetched:?}");
+    assert_eq!(fetched[0], url);
+    assert_eq!(
+        a.fetched_urls().len(),
+        1,
+        "the single fetch comes from arquivo"
+    );
+    assert!(
+        c.fetched_urls().is_empty(),
+        "commoncrawl duplicate must not be fetched: {:?}",
+        c.fetched_urls()
+    );
 }
 
 #[tokio::test]
@@ -709,6 +896,134 @@ async fn multi_source_dedupe_keys_distinct_per_origin() {
     assert_ne!(key("arquivo"), key("commoncrawl"));
     assert_ne!(key("arquivo"), key("live"));
     assert_ne!(key("arquivo"), key("archive"));
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Payload content gate (Phase 3): non-JS captures are rejected
+// before hunting and never consume the shared success cap.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn payload_gate_rejects_html_error_body_and_passes_cap() {
+    // aaa.js sorts first (URL tiebreak, same timestamp) but its
+    // capture is an HTML error page; zzz.js is real JS. Cap 1 must
+    // fall through to zzz.js — the HTML body must not consume it.
+    let js = fake_js_with_secret();
+    let html_url = "https://example.test/aaa.js";
+    let js_url = "https://example.test/zzz.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20240101000000", html_url, Some("DHTML"));
+    a.snap("20240101000000", js_url, Some("DJS"));
+    a.text(
+        html_url,
+        "<!DOCTYPE html><html><head><title>404</title></head><body>not found</body></html>",
+    );
+    a.text(js_url, &js);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (findings, _id) = hunt_via_engine(sources, &target, 1, 4, "payload-gate-html").await;
+    assert!(
+        findings.iter().any(|f| f.asset_url == js_url),
+        "valid JS after the rejected HTML body must be hunted: {:?}",
+        findings.iter().map(|f| &f.asset_url).collect::<Vec<_>>()
+    );
+    assert!(
+        findings.iter().all(|f| f.asset_url != html_url),
+        "HTML payload must produce no findings"
+    );
+}
+
+#[tokio::test]
+async fn payload_gate_rejects_pure_json_body() {
+    let js = fake_js_with_secret();
+    let json_url = "https://example.test/aaa.js";
+    let js_url = "https://example.test/zzz.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20240101000000", json_url, Some("DJSON"));
+    a.snap("20240101000000", js_url, Some("DJS"));
+    a.text(json_url, "{\"error\":\"not found\"}");
+    a.text(js_url, &js);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (findings, _id) = hunt_via_engine(sources, &target, 1, 4, "payload-gate-json").await;
+    assert!(
+        findings.iter().any(|f| f.asset_url == js_url),
+        "valid JS must be hunted after rejected JSON: {:?}",
+        findings.iter().map(|f| &f.asset_url).collect::<Vec<_>>()
+    );
+    assert!(findings.iter().all(|f| f.asset_url != json_url));
+}
+
+#[tokio::test]
+async fn payload_gate_rejects_binary_garbage_body() {
+    // Binary Garbage branch: first char NUL after trim => Garbage =>
+    // rejected before hunting, never consumes the cap. Mirrors the
+    // pure-JSON test with a binary payload at aaa.js / cap-1.
+    let js = fake_js_with_secret();
+    let bin_url = "https://example.test/aaa.js";
+    let js_url = "https://example.test/zzz.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20240101000000", bin_url, Some("DBIN"));
+    a.snap("20240101000000", js_url, Some("DJS"));
+    a.text(bin_url, "\u{0}PNG\r\n\u{1a}\n<binary junk bytes>");
+    a.text(js_url, &js);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (findings, _id) = hunt_via_engine(sources, &target, 1, 4, "payload-gate-garbage").await;
+    assert!(
+        findings.iter().any(|f| f.asset_url == js_url),
+        "valid JS must be hunted after rejected binary: {:?}",
+        findings.iter().map(|f| &f.asset_url).collect::<Vec<_>>()
+    );
+    assert!(
+        findings.iter().all(|f| f.asset_url != bin_url),
+        "binary garbage payload must produce no findings"
+    );
+}
+
+#[tokio::test]
+async fn payload_gate_whitespace_first_does_not_consume_cap() {
+    // Task 7 direct: whitespace-only capture returns false from
+    // record_historical_snapshot, so cap 1 still reaches real JS.
+    let js = fake_js_with_secret();
+    let ws_url = "https://example.test/aaa.js";
+    let js_url = "https://example.test/zzz.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20240101000000", ws_url, Some("DWS"));
+    a.snap("20240101000000", js_url, Some("DJS"));
+    a.text(ws_url, "   \n\t  ");
+    a.text(js_url, &js);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (findings, _id) = hunt_via_engine(sources, &target, 1, 4, "payload-gate-ws").await;
+    assert!(
+        findings.iter().any(|f| f.asset_url == js_url),
+        "cap must fall through whitespace capture: {:?}",
+        findings.iter().map(|f| &f.asset_url).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn payload_gate_parses_js_mentioning_doctype() {
+    // Regression guard: a real bundle mentioning "<!doctype html>"
+    // mid-file must still be hunted (prefix-only markup check).
+    let js = format!("const t = \"<!doctype html>\";\n{}", fake_js_with_secret());
+    let url = "https://example.test/app.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20240101000000", url, Some("DOK"));
+    a.text(url, &js);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (findings, _id) = hunt_via_engine(sources, &target, 1, 4, "payload-gate-doctype").await;
+    assert!(
+        findings.iter().any(|f| f.asset_url == url),
+        "JS mentioning doctype mid-file must be hunted: {findings:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,7 +1441,7 @@ async fn arquivo_e2e_vs_stub() {
     // CSS and non-200 rows filtered.
     let target = Url::parse("https://example.org/").unwrap();
     let snaps = client
-        .discover_js(&target, 25, 2000, 2026)
+        .discover_js(&target, 25, 2000, 2026, 2)
         .await
         .expect("discover example.org");
     assert!(snaps.iter().all(|s| s.source == "arquivo"));
@@ -1153,7 +1468,7 @@ async fn arquivo_e2e_vs_stub() {
     // mozilla.org tree: newest __utm.js capture wins.
     let target = Url::parse("https://www.mozilla.org/").unwrap();
     let snaps = client
-        .discover_js(&target, 25, 2000, 2026)
+        .discover_js(&target, 25, 2000, 2026, 2)
         .await
         .expect("discover mozilla.org");
     let utm = snaps
@@ -1163,6 +1478,106 @@ async fn arquivo_e2e_vs_stub() {
     assert_eq!(utm.timestamp, "20090512031844", "newest-per-URL must win");
     let body = client.fetch_text(utm).await.expect("fetch raw replay");
     assert!(!body.is_empty(), "replay body must not be empty");
+    server.assert_only_stub_host();
+}
+
+/// Task 13: Arquivo discovery is windowed (two-year windows newest-first,
+/// per-window `from`/`to` bounds) instead of one full-range query. With
+/// rows only in the newest window (distinct count below the early-stop
+/// threshold) the client still descends into older windows, but every
+/// request must carry that window's bounds — never the full range.
+#[tokio::test]
+async fn arquivo_windowed_discovery_per_window_bounds_newest_first() {
+    let newest_rows = "\
+        {\"url\": \"https://example.org/new-a.js\", \"timestamp\": \"20260101120000\", \"mime\": \"text/javascript\", \"status\": \"200\", \"digest\": \"DNAA\"}\n\
+        {\"url\": \"https://example.org/new-b.js\", \"timestamp\": \"20260102120000\", \"mime\": \"text/javascript\", \"status\": \"200\", \"digest\": \"DNAB\"}\n";
+    let server = StubServer::start(move |path, _| {
+        if path.contains("from=20260101000000") {
+            StubResponse::new(200, newest_rows)
+        } else {
+            StubResponse::new(200, "")
+        }
+    })
+    .await;
+    let base = Url::parse(&server.base()).expect("stub base url");
+    let client =
+        ArquivoClient::with_base_url("pscon-qa/1", 30, 1_000_000, base).expect("construct");
+    let target = Url::parse("https://example.org/").unwrap();
+    // 2024..=2026 splits into windows (2026,2026) then (2024,2025).
+    let snaps = client
+        .discover_js(&target, 25, 2024, 2026, 2)
+        .await
+        .expect("discover");
+    assert_eq!(snaps.len(), 2, "{snaps:?}");
+
+    let paths = server.recorded_paths();
+    // Two windows x two shapes, newest window first.
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    for p in &paths[..2] {
+        assert!(
+            p.contains("from=20260101000000") && p.contains("to=20261231235959"),
+            "newest window bounds first: {paths:?}"
+        );
+    }
+    for p in &paths[2..] {
+        assert!(
+            p.contains("from=20240101000000") && p.contains("to=20251231235959"),
+            "older window bounds second: {paths:?}"
+        );
+    }
+    assert!(
+        paths
+            .iter()
+            .all(|p| !(p.contains("from=20240101000000") && p.contains("to=20261231235959"))),
+        "no single full-range query may be issued: {paths:?}"
+    );
+    server.assert_only_stub_host();
+}
+
+/// Task 13: early stop — once the newest window yields at least
+/// `max(4 * max_snapshots, 500)` distinct JS URLs, older windows are
+/// never queried.
+#[tokio::test]
+async fn arquivo_windowed_discovery_early_stop_skips_older_windows() {
+    // 500 distinct JS URLs in the newest window: meets the stop
+    // threshold for cap=25 (max(4*25, 500) = 500) exactly.
+    let mut newest_rows = String::new();
+    for i in 0..500 {
+        newest_rows.push_str(&format!(
+            "{{\"url\": \"https://example.org/f{i}.js\", \"timestamp\": \"20260101120000\", \
+             \"mime\": \"text/javascript\", \"status\": \"200\", \"digest\": \"D{i}\"}}\n"
+        ));
+    }
+    let server = StubServer::start(move |path, _| {
+        if path.contains("from=20260101000000") {
+            StubResponse::new(200, newest_rows.clone())
+        } else {
+            StubResponse::new(200, "")
+        }
+    })
+    .await;
+    let base = Url::parse(&server.base()).expect("stub base url");
+    let client =
+        ArquivoClient::with_base_url("pscon-qa/1", 30, 1_000_000, base).expect("construct");
+    let target = Url::parse("https://example.org/").unwrap();
+    let snaps = client
+        .discover_js(&target, 25, 2020, 2026, 2)
+        .await
+        .expect("discover");
+    assert_eq!(snaps.len(), 25, "selection cap still applied");
+
+    let paths = server.recorded_paths();
+    assert_eq!(
+        paths.len(),
+        2,
+        "only the newest window (both shapes) may be requested: {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|p| p.contains("from=20260101000000") && p.contains("to=20261231235959")),
+        "newest-window bounds only: {paths:?}"
+    );
     server.assert_only_stub_host();
 }
 
@@ -1208,7 +1623,7 @@ async fn commoncrawl_e2e_vs_stub() {
     // Year filter 2024..=2026; the 2019 collection's index 404s in the
     // stub, so no 2019 rows can appear.
     let snaps = client
-        .discover_js(&target, 25, 2024, 2026)
+        .discover_js(&target, 25, 2024, 2026, 2)
         .await
         .expect("discover");
     assert_eq!(client.name(), "commoncrawl");
@@ -1266,7 +1681,7 @@ async fn commoncrawl_refuses_200_instead_of_206() {
         .expect("construct");
     let target = Url::parse("https://www.mozilla.org/").unwrap();
     let snaps = client
-        .discover_js(&target, 25, 2024, 2026)
+        .discover_js(&target, 25, 2024, 2026, 2)
         .await
         .expect("discover");
     let app = snaps
@@ -1310,7 +1725,7 @@ async fn commoncrawl_index_502_retry_then_succeed() {
         .expect("construct");
     let target = Url::parse("https://www.mozilla.org/").unwrap();
     let snaps = client
-        .discover_js(&target, 25, 2024, 2026)
+        .discover_js(&target, 25, 2024, 2026, 2)
         .await
         .expect("discover after retry");
     assert!(!snaps.is_empty());
@@ -1466,7 +1881,7 @@ async fn live_arquivo_smoke() {
     assert_eq!(client.name(), "arquivo");
     let target = Url::parse("https://www.mozilla.org/").unwrap();
     let snaps = client
-        .discover_js(&target, 3, 2020, 2026)
+        .discover_js(&target, 3, 2020, 2026, 2)
         .await
         .expect("live arquivo discovery");
     for snap in &snaps {
@@ -1487,7 +1902,7 @@ async fn live_commoncrawl_smoke() {
     assert_eq!(client.name(), "commoncrawl");
     let target = Url::parse("https://www.mozilla.org/").unwrap();
     let snaps = client
-        .discover_js(&target, 3, 2024, 2026)
+        .discover_js(&target, 3, 2024, 2026, 2)
         .await
         .expect("live commoncrawl discovery");
     for snap in &snaps {
@@ -1495,4 +1910,520 @@ async fn live_commoncrawl_smoke() {
         let text = client.fetch_text(snap).await.expect("live cc fetch");
         assert!(!text.trim().is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 14: early-stop on distinct JS URLs, not raw rows.
+// Wayback stub: newest window returns 3000 raw rows but only 3 distinct
+// URLs (cap 25) => selection must descend into older windows. CC mirror:
+// newest collection returns >=3000 raw rows over 3 distinct URLs => older
+// collections must be queried. Old raw-row thresholds stopped early.
+// ---------------------------------------------------------------------------
+
+/// Build a Wayback CDX body `total` rows cycling through `urls` (3 distinct
+/// URLs, repeated timestamps/digests). Rows are valid JS (status 200,
+/// javascript mime) so distinct-canonical counting applies.
+fn wayback_dup_cdx_body(urls: &[&str], total: usize, ts_of: &dyn Fn() -> String) -> String {
+    let mut out =
+        String::from("[[\"timestamp\",\"original\",\"statuscode\",\"mimetype\",\"digest\"]");
+    for i in 0..total {
+        let u = urls[i % urls.len()];
+        out.push_str(&format!(
+            ",[\"{}\",\"{}\",\"200\",\"text/javascript\",\"D{}\"]",
+            ts_of(),
+            u,
+            i % 7 // few digests; ranking not under test here
+        ));
+    }
+    out.push(']');
+    out
+}
+
+#[tokio::test]
+async fn wayback_early_stop_distinct_urls_descends_to_older_windows() {
+    let urls = [
+        "https://example.com/app.js",
+        "https://example.com/main.js",
+        "https://example.com/bundle.js",
+    ];
+    let newest = wayback_dup_cdx_body(&urls, 3000, &|| "20250101120000".to_string());
+    let older = wayback_dup_cdx_body(&urls, 3, &|| "20210101120000".to_string());
+    let server = StubServer::start(move |path, _| {
+        if path.contains("from=2024") {
+            StubResponse::new(200, newest.clone()).header("Content-Type", "application/json")
+        } else {
+            StubResponse::new(200, older.clone()).header("Content-Type", "application/json")
+        }
+    })
+    .await;
+    let base = Url::parse(&server.base()).expect("stub base url");
+    let client =
+        pscon::engine::archive::ArchiveClient::with_base_url("pscon-qa/1", 30, 1_000_000, base)
+            .expect("construct");
+    let target = Url::parse("https://example.com/").unwrap();
+    let snaps = client
+        .discover_js(&target, 25, 2020, 2025, 2)
+        .await
+        .expect("discover");
+    assert!(!snaps.is_empty(), "3 distinct URLs must still select");
+    let paths = server.recorded_paths();
+    assert!(
+        paths.iter().any(|p| p.contains("from=2020")),
+        "older windows MUST be queried when distinct URLs (3) < threshold (500); \
+         raw-row stop made this false. Recorded: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn commoncrawl_early_stop_distinct_urls_descends_to_older_collections() {
+    // Two overlapping collections; newest returns 3000 raw rows over 3
+    // distinct URLs, older returns 3 rows. Old code stopped after the
+    // newest collection (>=3000 raw rows) and never queried the older one.
+    let collinfo = r#"[
+        {"id": "CC-MAIN-2025-43", "name": "Oct 2025"},
+        {"id": "CC-MAIN-2024-10", "name": "Mar 2024"}
+    ]"#;
+    let urls = [
+        "https://example.com/app.js",
+        "https://example.com/main.js",
+        "https://example.com/bundle.js",
+    ];
+    let mk = |total: usize, ts: &str| -> String {
+        let mut out = String::new();
+        for i in 0..total {
+            out.push_str(&format!(
+                "{{\"url\": \"{}\", \"timestamp\": \"{}\", \"mime\": \"text/javascript\", \
+                 \"status\": \"200\", \"digest\": \"D{}\", \
+                 \"filename\": \"crawl-data/CC-MAIN-2025-43/segments/1/crawl/x.warc.gz\", \
+                 \"offset\": \"{}\", \"length\": \"100\"}}\n",
+                urls[i % urls.len()],
+                ts,
+                i % 7,
+                1000 + i
+            ));
+        }
+        out
+    };
+    let newest = mk(3000, "20251014220259");
+    let older = mk(3, "20241014220259");
+    let server = StubServer::start(move |path, _| {
+        if path.contains("collinfo") {
+            StubResponse::new(200, collinfo.to_string()).header("Content-Type", "application/json")
+        } else if path.contains("CC-MAIN-2025-43-index") {
+            StubResponse::new(200, newest.clone()).header("Content-Type", "application/x-ndjson")
+        } else if path.contains("CC-MAIN-2024-10-index") {
+            StubResponse::new(200, older.clone()).header("Content-Type", "application/x-ndjson")
+        } else {
+            StubResponse::new(404, "nope")
+        }
+    })
+    .await;
+    let base = Url::parse(&server.base()).expect("stub base url");
+    let client = CommonCrawlClient::with_base_urls("pscon-qa/1", 30, 1_000_000, base.clone(), base)
+        .expect("construct");
+    let target = Url::parse("https://example.com/").unwrap();
+    let snaps = client
+        .discover_js(&target, 25, 2020, 2026, 2)
+        .await
+        .expect("discover");
+    assert!(!snaps.is_empty(), "3 distinct URLs must still select");
+    let paths = server.recorded_paths();
+    assert!(
+        paths.iter().any(|p| p.contains("CC-MAIN-2024-10-index")),
+        "older collections MUST be queried when distinct URLs (3) < threshold (500); \
+         raw-row stop made this false. Recorded: {paths:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 15: legacy "newest" rollback — sequential per-source hunt.
+// First source exhausts the shared cap; the second source is never
+// even discovered (contrast scored mode, which discovers all first).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_newest_first_source_exhausts_cap_second_never_discovered() {
+    let js = fake_js_with_secret();
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20240101000000", "https://example.test/a1.js", Some("DA1"));
+    a.snap("20240101000000", "https://example.test/a2.js", Some("DA2"));
+    a.text("https://example.test/a1.js", &js);
+    a.text("https://example.test/a2.js", &js);
+    let mut c = FakeSource::new("commoncrawl");
+    c.snap("20240101000000", "https://example.test/c1.js", Some("DC1"));
+    c.text("https://example.test/c1.js", &js);
+    let (a, c) = (Arc::new(a), Arc::new(c));
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _, c.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    // Cap 2 filled entirely by arquivo's two snaps in legacy mode.
+    let (_findings, _id) =
+        hunt_via_engine_ranked(sources, &target, 2, 6, "newest", "legacy-newest").await;
+    assert_eq!(
+        c.discover_call_count(),
+        0,
+        "legacy mode must not discover the second source once the cap is filled: {}",
+        c.discover_call_count()
+    );
+    assert!(
+        c.fetched_urls().is_empty(),
+        "legacy mode must never fetch from the second source: {:?}",
+        c.fetched_urls()
+    );
+    let fetched = fetched_union(std::slice::from_ref(&a));
+    assert_eq!(fetched.len(), 2, "arquivo fills the cap: {fetched:?}");
+}
+
+#[tokio::test]
+async fn legacy_unknown_ranking_value_falls_back_to_scored() {
+    // Unknown ranking strings warn and take the scored path (which
+    // discovers every source before fetching).
+    let js = fake_js_with_secret();
+    let mut a = FakeSource::new("arquivo");
+    // Newest junk tracker from arquivo; older substantive bundle via CC.
+    a.snap(
+        "20260101000000",
+        "https://example.test/__utm.js",
+        Some("DUTM"),
+    );
+    a.text("https://example.test/__utm.js", &js);
+    let mut c = FakeSource::new("commoncrawl");
+    c.snap(
+        "20210101000000",
+        "https://example.test/main.js",
+        Some("DMAIN"),
+    );
+    c.text("https://example.test/main.js", &js);
+    let (a, c) = (Arc::new(a), Arc::new(c));
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _, c.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (_findings, _id) =
+        hunt_via_engine_ranked(sources, &target, 1, 4, "bogus-mode", "legacy-unknown").await;
+    assert_eq!(
+        c.discover_call_count(),
+        1,
+        "scored fallback discovers all sources first"
+    );
+    let fetched = fetched_union(std::slice::from_ref(&a));
+    assert!(
+        !fetched.is_empty(),
+        "scored fallback must actually fetch via the scored path: {fetched:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 18: historical_versions_per_url knob — versions=3 hunts all three
+// distinct digests of one URL under a generous cap.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn versions_per_url_three_hunts_all_three_digests() {
+    let js = fake_js_with_secret();
+    let url = "https://example.test/app.js";
+    let mut a = FakeSource::new("arquivo");
+    a.snap("20190101120000", url, Some("D2019"));
+    a.snap("20210101120000", url, Some("D2021"));
+    a.snap("20240101120000", url, Some("D2024"));
+    a.text(url, &js);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+    let (_findings, _id) =
+        hunt_via_engine_ranked_versions(sources, &target, 10, 10, 3, "versions-three").await;
+    let fetched = a.fetched_urls();
+    assert_eq!(
+        fetched.len(),
+        3,
+        "versions=3 must fetch all three digests: {fetched:?}"
+    );
+    assert!(fetched.iter().all(|u| u == url), "{fetched:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Task 19: endpoint provenance — historical hunt stamps origin/timestamp
+// on stored endpoints extracted from the captured JS.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn historical_hunt_stamps_endpoint_provenance() {
+    let ts = "20210102030405";
+    let url = "https://example.test/app.js";
+    let body = "fetch('/api/x', {method: 'POST'});\n";
+    let mut a = FakeSource::new("arquivo");
+    a.snap(ts, url, Some("D19"));
+    a.text(url, body);
+    let a = Arc::new(a);
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![a.clone() as _];
+    let target = Url::parse("https://example.test/").unwrap();
+
+    let dir = tmpdir("endpoint-provenance");
+    let config = test_config(&dir);
+    let store = Store::open(&dir.join("pscon.db")).expect("store");
+    let engine = ScanEngine::new(
+        config.clone(),
+        store.clone(),
+        pscon::core::EventBus::new(64),
+    );
+    let mut opts = test_opts(&config);
+    opts.archive_max_snapshots = 10;
+    opts.archive_discovery_size = 10;
+    opts.historical_sources_override = Some(sources);
+    let snapshot = ScanSnapshot {
+        target: target.to_string(),
+        page_url: target.to_string(),
+        title: None,
+        html: None,
+        resources: Vec::new(),
+        network: Vec::new(),
+        inline_scripts: Vec::new(),
+        storage_keys: Vec::new(),
+        extension_version: None,
+        captured_at: chrono::Utc::now(),
+    };
+    let record = engine
+        .run_snapshot(snapshot, opts)
+        .await
+        .expect("engine scan completes");
+
+    let endpoints = store
+        .endpoints_for_scan(record.id)
+        .expect("endpoints for scan");
+    let hit = endpoints
+        .iter()
+        .find(|e| e.normalized.contains("/api/x"))
+        .unwrap_or_else(|| panic!("expected /api/x endpoint, got {endpoints:?}"));
+    assert_eq!(hit.origin, "arquivo", "origin: {hit:?}");
+    assert_eq!(
+        hit.archive_timestamp.as_deref(),
+        Some(ts),
+        "archive_timestamp: {hit:?}"
+    );
+    assert_eq!(hit.inferred_from, None);
+}
+
+// ---------------------------------------------------------------------------
+// Task 20: related-endpoint inference + verification rescoring.
+// Live-site stub scan: the page JS contains only
+// `fetch POST /api/v2/orders/123/cancel`. Inference must store
+// sibling candidates (refund/confirm/ship/…) with
+// `provider = "inferred:sibling-action"`, verify them live (via the
+// safe GET conversion), and rescore: refund (stub 200 JSON) promoted
+// above ship (stub 404) on priority AND confidence. Budget 0 => no
+// inferred rows at all.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn infer_related_endpoints_verified_and_rescored() {
+    let server = StubServer::start(|path, _| {
+        let clean = path.split('?').next().unwrap_or(path);
+        match clean {
+            "/" => StubResponse::new(
+                200,
+                "<!doctype html><html><head><script src=\"/app.js\"></script></head><body>hi</body></html>",
+            )
+            .header("Content-Type", "text/html"),
+            "/app.js" => StubResponse::new(
+                200,
+                "fetch('/api/v2/orders/123/cancel', {method: 'POST'});\n",
+            )
+            .header("Content-Type", "application/javascript"),
+            // Stub answers path-only (verification converts POST to GET).
+            "/api/v2/orders/1/refund" => {
+                StubResponse::new(200, "{\"ok\":true}").header("Content-Type", "application/json")
+            }
+            "/api/v2/orders/1/ship" => StubResponse::new(404, "not found"),
+            _ => StubResponse::new(404, "not found"),
+        }
+    })
+    .await;
+
+    let dir = tmpdir("infer-related");
+    let config = test_config(&dir);
+    let store = Store::open(&dir.join("pscon.db")).expect("store");
+    let engine = ScanEngine::new(
+        config.clone(),
+        store.clone(),
+        pscon::core::EventBus::new(64),
+    );
+    let target = Url::parse(&server.base()).expect("target");
+    let mut opts = test_opts(&config);
+    opts.verify = true;
+    opts.infer_related_endpoints = true;
+    opts.max_inferred_endpoints = 10;
+    let record = engine.run(target, opts).await.expect("scan completes");
+
+    let endpoints = store
+        .endpoints_for_scan(record.id)
+        .expect("endpoints for scan");
+    let by_path = |needle: &str| {
+        endpoints
+            .iter()
+            .find(|e| e.normalized.contains(needle))
+            .unwrap_or_else(|| panic!("expected endpoint containing {needle}: {endpoints:?}"))
+    };
+    let refund = by_path("/refund");
+    let ship = by_path("/ship");
+    assert_eq!(refund.provider, "inferred:sibling-action", "{refund:?}");
+    assert_eq!(ship.provider, "inferred:sibling-action", "{ship:?}");
+    assert!(
+        refund
+            .inferred_from
+            .as_deref()
+            .is_some_and(|s| s.contains("sibling-action") && s.contains("/cancel")),
+        "refund must carry its evidence chain: {:?}",
+        refund.inferred_from
+    );
+    // Relative ordering only (no absolute numbers): accessible refund
+    // promoted (*1.5/+0.3), not_found ship demoted (*0.5).
+    assert!(
+        refund.priority > ship.priority,
+        "refund.priority {} > ship.priority {}",
+        refund.priority,
+        ship.priority
+    );
+    assert!(
+        refund.confidence > ship.confidence,
+        "refund.confidence {} > ship.confidence {}",
+        refund.confidence,
+        ship.confidence
+    );
+}
+
+#[tokio::test]
+async fn infer_budget_zero_stores_no_inferred_rows() {
+    let server = StubServer::start(|path, _| {
+        let clean = path.split('?').next().unwrap_or(path);
+        match clean {
+            "/" => StubResponse::new(
+                200,
+                "<!doctype html><html><head><script src=\"/app.js\"></script></head><body>hi</body></html>",
+            )
+            .header("Content-Type", "text/html"),
+            "/app.js" => StubResponse::new(
+                200,
+                "fetch('/api/v2/orders/123/cancel', {method: 'POST'});\n",
+            )
+            .header("Content-Type", "application/javascript"),
+            _ => StubResponse::new(404, "not found"),
+        }
+    })
+    .await;
+
+    let dir = tmpdir("infer-budget-zero");
+    let config = test_config(&dir);
+    let store = Store::open(&dir.join("pscon.db")).expect("store");
+    let engine = ScanEngine::new(
+        config.clone(),
+        store.clone(),
+        pscon::core::EventBus::new(64),
+    );
+    let target = Url::parse(&server.base()).expect("target");
+    let mut opts = test_opts(&config);
+    opts.verify = true;
+    opts.infer_related_endpoints = true;
+    opts.max_inferred_endpoints = 0; // budget 0 => off
+    let record = engine.run(target, opts).await.expect("scan completes");
+
+    let endpoints = store
+        .endpoints_for_scan(record.id)
+        .expect("endpoints for scan");
+    assert!(
+        endpoints
+            .iter()
+            .all(|e| !e.provider.starts_with("inferred:")),
+        "budget 0 must store no inferred rows: {endpoints:?}"
+    );
+}
+
+#[tokio::test]
+async fn historical_endpoint_attributes_to_its_asset_timeline() {
+    // B1: endpoints parsed from a historical payload carry the
+    // snapshot's original URL as source_asset (not
+    // "{source}:{timestamp}"), so history::build can attribute them
+    // to the stored asset version instead of bucketing them as
+    // unattributed.
+    use pscon::engine::history;
+
+    let mut fake = FakeSource::new("arquivo");
+    fake.snap("20210101120000", "https://example.test/app.js", None);
+    fake.text(
+        "https://example.test/app.js",
+        "fetch('/api/historical-items', { method: 'GET' });\n",
+    );
+    let sources: Vec<Arc<dyn HistoricalSource>> = vec![Arc::new(fake)];
+
+    let dir = tmpdir("historical-attribution");
+    let config = test_config(&dir);
+    let store = Store::open(&dir.join("pscon.db")).expect("store");
+    let engine = ScanEngine::new(
+        config.clone(),
+        store.clone(),
+        pscon::core::EventBus::new(64),
+    );
+    let mut opts = test_opts(&config);
+    opts.archive_max_snapshots = 10;
+    opts.archive_discovery_size = 20;
+    opts.historical_versions_per_url = 2;
+    opts.historical_sources_override = Some(sources);
+    let target = Url::parse("https://example.test/").expect("target");
+    let snapshot = ScanSnapshot {
+        target: target.to_string(),
+        page_url: target.to_string(),
+        title: None,
+        html: None,
+        resources: Vec::new(),
+        network: Vec::new(),
+        inline_scripts: Vec::new(),
+        storage_keys: Vec::new(),
+        extension_version: None,
+        captured_at: chrono::Utc::now(),
+    };
+    let record = engine
+        .run_snapshot(snapshot, opts)
+        .await
+        .expect("engine scan completes");
+
+    let assets = store.assets_for_scan(record.id).expect("assets");
+    let endpoints = store.endpoints_for_scan(record.id).expect("endpoints");
+    let secrets = store.secrets_for_scan(record.id).expect("secrets");
+
+    let historical: Vec<_> = endpoints.iter().filter(|e| e.origin == "arquivo").collect();
+    assert_eq!(
+        historical.len(),
+        1,
+        "exactly one historical endpoint stored: {endpoints:?}"
+    );
+    assert_eq!(
+        historical[0].source_asset.as_deref(),
+        Some("https://example.test/app.js"),
+        "endpoint source_asset must be the real asset URL (B1)"
+    );
+    assert!(
+        historical[0].normalized.contains("/api/historical-items"),
+        "historical endpoint normalized: {}",
+        historical[0].normalized
+    );
+
+    let built = history::build(&assets, &endpoints, &secrets);
+    assert!(
+        built
+            .unattributed
+            .endpoints
+            .iter()
+            .all(|e| !(e.origin == "arquivo" && e.normalized.contains("/api/historical-items"))),
+        "historical endpoint must not be unattributed: {:?}",
+        built.unattributed.endpoints
+    );
+    let timeline = built
+        .timelines
+        .iter()
+        .find(|t| t.group_key.contains("app.js"))
+        .expect("app.js timeline exists");
+    assert!(
+        timeline
+            .versions
+            .iter()
+            .any(|v| v.origin == "arquivo" && v.timestamp == "20210101120000"),
+        "app.js timeline must contain the arquivo version: {:?}",
+        timeline.versions
+    );
 }

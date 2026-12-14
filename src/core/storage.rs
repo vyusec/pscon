@@ -103,7 +103,10 @@ impl Store {
                 priority REAL NOT NULL,
                 confidence REAL NOT NULL,
                 provider TEXT NOT NULL,
-                discovered_at TEXT NOT NULL
+                discovered_at TEXT NOT NULL,
+                origin TEXT NOT NULL DEFAULT 'live',
+                archive_timestamp TEXT,
+                inferred_from TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_endpoints_scan ON endpoints(scan_id);
             CREATE INDEX IF NOT EXISTS idx_endpoints_norm ON endpoints(scan_id, normalized);
@@ -189,6 +192,7 @@ impl Store {
         // stays usable and a later open simply resumes the remainder.
         add_missing_columns(&conn, "secrets", SECRETS_ADDITIONS)?;
         add_missing_columns(&conn, "assets", ASSETS_ADDITIONS)?;
+        add_missing_columns(&conn, "endpoints", ENDPOINTS_ADDITIONS)?;
         Ok(())
     }
 
@@ -301,8 +305,9 @@ impl Store {
         conn.execute(
             "INSERT OR REPLACE INTO endpoints
              (id, scan_id, method, url, normalized, path_template, params_json, source_asset, source_line,
-              context, role, sensitivity, auth_required, verify_safe, priority, confidence, provider, discovered_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+              context, role, sensitivity, auth_required, verify_safe, priority, confidence, provider, discovered_at,
+              origin, archive_timestamp, inferred_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 endpoint.id.to_string(),
                 endpoint.scan_id.to_string(),
@@ -322,6 +327,9 @@ impl Store {
                 endpoint.confidence,
                 endpoint.provider,
                 endpoint.discovered_at.to_rfc3339(),
+                endpoint.origin,
+                endpoint.archive_timestamp,
+                endpoint.inferred_from,
             ],
         )?;
         Ok(())
@@ -392,6 +400,22 @@ impl Store {
         Ok(())
     }
 
+    /// Apply a verification verdict to a stored endpoint's
+    /// priority/confidence (Task 20 rescoring for inferred endpoints).
+    pub fn update_endpoint_verdict(
+        &self,
+        id: Uuid,
+        priority: f32,
+        confidence: f32,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE endpoints SET priority = ?1, confidence = ?2 WHERE id = ?3",
+            params![priority, confidence, id.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_decision(&self, decision: &DecisionRecord) -> anyhow::Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
@@ -437,7 +461,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, scan_id, method, url, normalized, path_template, params_json, source_asset,
                     source_line, context, role, sensitivity, auth_required, verify_safe, priority,
-                    confidence, provider, discovered_at
+                    confidence, provider, discovered_at, origin, archive_timestamp, inferred_from
              FROM endpoints WHERE scan_id = ?1 ORDER BY priority DESC, url",
         )?;
         let rows = stmt.query_map(params![scan_id.to_string()], row_to_endpoint)?;
@@ -608,6 +632,13 @@ const ASSETS_ADDITIONS: &[(&str, &str)] = &[
     ("archive_timestamp", "archive_timestamp TEXT"),
 ];
 
+/// Columns added after v0.1.2 to `endpoints` (Task 19 provenance).
+const ENDPOINTS_ADDITIONS: &[(&str, &str)] = &[
+    ("origin", "origin TEXT NOT NULL DEFAULT 'live'"),
+    ("archive_timestamp", "archive_timestamp TEXT"),
+    ("inferred_from", "inferred_from TEXT"),
+];
+
 /// Column names present on `table`, via `PRAGMA table_info`.
 /// `table` is a compile-time constant in this module (never user input),
 /// so interpolating it is safe; it cannot be bound as a parameter.
@@ -722,6 +753,11 @@ fn row_to_endpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<Endpoint> {
         discovered_at: DateTime::parse_from_rfc3339(&row.get::<_, String>(17)?)
             .map(|d| d.with_timezone(&Utc))
             .map_err(to_sql_err)?,
+        origin: row
+            .get::<_, Option<String>>(18)?
+            .unwrap_or_else(|| "live".into()),
+        archive_timestamp: row.get(19)?,
+        inferred_from: row.get(20)?,
     })
 }
 
@@ -837,6 +873,14 @@ mod tests {
             masked_value TEXT NOT NULL, entropy REAL NOT NULL, is_real INTEGER,
             risk REAL NOT NULL, validated INTEGER, context TEXT, discovered_at TEXT NOT NULL
         );
+        CREATE TABLE endpoints (
+            id TEXT PRIMARY KEY, scan_id TEXT NOT NULL, method TEXT NOT NULL,
+            url TEXT NOT NULL, normalized TEXT NOT NULL, path_template TEXT NOT NULL,
+            params_json TEXT NOT NULL, source_asset TEXT, source_line INTEGER,
+            context TEXT, role TEXT NOT NULL, sensitivity REAL NOT NULL,
+            auth_required INTEGER, verify_safe INTEGER, priority REAL NOT NULL,
+            confidence REAL NOT NULL, provider TEXT NOT NULL, discovered_at TEXT NOT NULL
+        );
     "#;
 
     fn sample_secret(scan_id: Uuid) -> SecretFinding {
@@ -884,6 +928,32 @@ mod tests {
         }
     }
 
+    fn sample_endpoint(scan_id: Uuid) -> Endpoint {
+        Endpoint {
+            id: Uuid::new_v4(),
+            scan_id,
+            method: "POST".into(),
+            url: "https://example.test/api/x".into(),
+            normalized: "/api/x".into(),
+            path_template: "/api/x".into(),
+            params: vec![],
+            source_asset: Some("arquivo:20240102030405".into()),
+            origin: "arquivo".into(),
+            archive_timestamp: Some("20240102030405".into()),
+            inferred_from: Some(r#"[{"rule":"sibling-action"}]"#.into()),
+            source_line: Some(3),
+            context: Some("fetch('/api/x')".into()),
+            role: "api".into(),
+            sensitivity: 0.5,
+            auth_required: Some(false),
+            verify_safe: Some(true),
+            priority: 0.7,
+            confidence: 0.3,
+            provider: "inferred:sibling-action".into(),
+            discovered_at: Utc::now(),
+        }
+    }
+
     /// Hand-check the serialized finding against `schemas/report.v1.json`
     /// (secret items): required fields present, enums in vocabulary.
     fn assert_secret_json_valid(v: &serde_json::Value) {
@@ -926,6 +996,7 @@ mod tests {
         let scan_id = Uuid::new_v4();
         let old_secret_id = Uuid::new_v4();
         let old_asset_id = Uuid::new_v4();
+        let old_endpoint_id = Uuid::new_v4();
         let ts = "2024-01-01T00:00:00+00:00";
         {
             let conn = Connection::open(&db_path).unwrap();
@@ -953,6 +1024,15 @@ mod tests {
                 params![old_asset_id.to_string(), scan_id.to_string(), ts],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO endpoints (id, scan_id, method, url, normalized, path_template,
+                    params_json, source_asset, source_line, context, role, sensitivity,
+                    auth_required, verify_safe, priority, confidence, provider, discovered_at)
+                 VALUES (?1, ?2, 'GET', 'https://example.test/api/old', '/api/old', '/api/old',
+                    '[]', NULL, 1, NULL, 'api', 0.5, NULL, 1, 0.4, 0.9, 'heuristic', ?3)",
+                params![old_endpoint_id.to_string(), scan_id.to_string(), ts],
+            )
+            .unwrap();
         }
 
         let store = Store::open(&db_path).expect("old DB must open with new code");
@@ -976,11 +1056,20 @@ mod tests {
         assert_eq!(assets[0].origin, ORIGIN_LIVE);
         assert_eq!(assets[0].archive_timestamp, None);
 
+        let endpoints = store.endpoints_for_scan(scan_id).unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].id, old_endpoint_id);
+        assert_eq!(endpoints[0].origin, ORIGIN_LIVE);
+        assert_eq!(endpoints[0].archive_timestamp, None);
+        assert_eq!(endpoints[0].inferred_from, None);
+
         // New-code round trip with every new field populated.
         let secret = sample_secret(scan_id);
         store.insert_secret(&secret).unwrap();
         let asset = sample_asset(scan_id);
         store.insert_asset(&asset).unwrap();
+        let endpoint = sample_endpoint(scan_id);
+        store.insert_endpoint(&endpoint).unwrap();
         let secrets = store.secrets_for_scan(scan_id).unwrap();
         let got = secrets
             .iter()
@@ -1006,6 +1095,39 @@ mod tests {
             Some("20240102030405")
         );
 
+        let endpoints = store.endpoints_for_scan(scan_id).unwrap();
+        let got_endpoint = endpoints
+            .iter()
+            .find(|e| e.id == endpoint.id)
+            .expect("new endpoint round-trips");
+        assert_eq!(got_endpoint.origin, "arquivo");
+        assert_eq!(
+            got_endpoint.archive_timestamp.as_deref(),
+            Some("20240102030405")
+        );
+        assert_eq!(
+            got_endpoint.inferred_from.as_deref(),
+            endpoint.inferred_from.as_deref()
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_provenance_round_trips_on_fresh_db() {
+        let dir = std::env::temp_dir().join(format!("pscon-ep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("ep.db")).unwrap();
+        let scan = store.create_scan("https://example.test").unwrap();
+        let endpoint = sample_endpoint(scan.id);
+        store.insert_endpoint(&endpoint).unwrap();
+        let got = store.endpoints_for_scan(scan.id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, endpoint.id);
+        assert_eq!(got[0].origin, "arquivo");
+        assert_eq!(got[0].archive_timestamp.as_deref(), Some("20240102030405"));
+        assert_eq!(got[0].inferred_from, endpoint.inferred_from);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1114,6 +1236,20 @@ mod tests {
         let asset: Asset = serde_json::from_str(&asset_json).unwrap();
         assert_eq!(asset.origin, ORIGIN_LIVE);
         assert_eq!(asset.archive_timestamp, None);
+
+        let endpoint_json = format!(
+            r#"{{"id":"{}","scan_id":"{}","method":"GET","url":"https://example.test/api",
+                "normalized":"/api","path_template":"/api","params":[],"source_asset":null,
+                "source_line":null,"context":null,"role":"api","sensitivity":0.5,
+                "auth_required":null,"verify_safe":null,"priority":0.4,"confidence":0.9,
+                "provider":"heuristic","discovered_at":"2024-01-01T00:00:00Z"}}"#,
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        let endpoint: Endpoint = serde_json::from_str(&endpoint_json).unwrap();
+        assert_eq!(endpoint.origin, ORIGIN_LIVE);
+        assert_eq!(endpoint.archive_timestamp, None);
+        assert_eq!(endpoint.inferred_from, None);
     }
 
     #[test]

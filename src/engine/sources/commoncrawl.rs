@@ -24,7 +24,7 @@
 //!
 //! The pinned [`SourceSnapshot`] has no room for the
 //! filename/offset/length a ranged fetch needs, so this client keeps
-//! an internal map from `"{timestamp}|{original_url}"` to the index
+//! an internal map from `"{timestamp}|{original_url}|{digest}"` to the index
 //! locator, populated by `discover_js`; `fetch_text` on a snapshot
 //! this client did not discover is an explicit error. The map is
 //! behind a mutex and safe for concurrent fetches.
@@ -71,14 +71,9 @@ const INDEX_TIMEOUT: Duration = Duration::from_secs(120);
 /// claimed below it (and even then only logged, never trusted).
 const INDEX_LIMIT: usize = 5000;
 /// Max collections queried per discovery. Older collections are
-/// walked only while the newest ones have not already returned an
-/// ample row count; the cap bounds the worst case on busy hosts.
+/// walked only while the newest ones have not already returned enough
+/// distinct JS URLs; the cap bounds the worst case on busy hosts.
 const MAX_COLLECTIONS: usize = 12;
-/// Stop descending into older collections once the newest ones have
-/// already returned this many raw rows: selection keeps the newest
-/// captures anyway, so older collections would only contribute
-/// low-rank tail entries.
-const EARLY_STOP_ROWS: usize = 3000;
 /// Oldest capture year queried when the config leaves `from_year`
 /// unset (0).
 const DEFAULT_FROM_YEAR: u32 = 1996;
@@ -151,7 +146,7 @@ pub struct CommonCrawlClient {
     data_base: Url,
     /// Collection list, fetched lazily once per client instance.
     collections: Mutex<Option<Vec<Collection>>>,
-    /// Snapshot key (`"{timestamp}|{original_url}"`) → ranged-fetch
+    /// Snapshot key (`"{timestamp}|{original_url}|{digest}"`) → ranged-fetch
     /// locator `(filename, offset, length)`, populated by discovery.
     locators: Mutex<HashMap<String, Locator>>,
 }
@@ -427,8 +422,10 @@ impl HistoricalSource for CommonCrawlClient {
     ///
     /// Collections overlapping `[from_year, to_year]` (0 = defaults)
     /// are walked newest→oldest, at most `MAX_COLLECTIONS` of them,
-    /// stopping early once the newest collections returned
-    /// `EARLY_STOP_ROWS` raw rows. Collections/shapes that fail are
+    /// stopping early once the newest collections returned enough
+    /// *distinct* canonical JS URLs (`max(4 × max_snapshots, 500)`):
+    /// raw-row counts inflate with duplicate shapes/collections and
+    /// would starve older captures. Collections/shapes that fail are
     /// logged and skipped; if every query failed the error is
     /// explicit rather than an empty result masquerading as
     /// "no captures".
@@ -438,6 +435,7 @@ impl HistoricalSource for CommonCrawlClient {
         max_snapshots: usize,
         from_year: u32,
         to_year: u32,
+        versions_per_url: usize,
     ) -> Result<Vec<SourceSnapshot>> {
         let host = normalize_host(
             target
@@ -473,6 +471,12 @@ impl HistoricalSource for CommonCrawlClient {
         let mut all_rows: Vec<IndexRow> = Vec::new();
         let mut failed = 0usize;
         let mut incomplete = 0usize;
+        // Early-stop on *distinct* canonical JS URLs, not raw rows:
+        // duplicate shapes/collections inflate raw counts and starve
+        // older captures. Rows failing canonicalization are skipped by
+        // selection anyway, so only Ok canonicals count.
+        let mut distinct_js_urls: HashSet<String> = HashSet::new();
+        let stop_after = max_snapshots.saturating_mul(4).max(500);
         for (queried, collection) in collections.iter().enumerate() {
             if queried >= MAX_COLLECTIONS {
                 debug!(
@@ -488,6 +492,18 @@ impl HistoricalSource for CommonCrawlClient {
                         if !complete {
                             incomplete += 1;
                         }
+                        for row in &rows {
+                            // Count only rows selection would keep:
+                            // JS, canonicalizable, plausible timestamp,
+                            // in-tree — mirroring `select_snapshots`.
+                            if is_js_row(row)
+                                && normalize_timestamp(&row.timestamp).is_some()
+                                && let Some(canonical) = canonicalize_original(&row.url)
+                                && host_belongs(&canonical, &host)
+                            {
+                                distinct_js_urls.insert(canonical);
+                            }
+                        }
                         all_rows.extend(rows);
                     }
                     Err(err) => {
@@ -496,11 +512,12 @@ impl HistoricalSource for CommonCrawlClient {
                     }
                 }
             }
-            if all_rows.len() >= EARLY_STOP_ROWS {
+            if distinct_js_urls.len() >= stop_after {
                 debug!(
                     host,
+                    distinct = distinct_js_urls.len(),
                     rows = all_rows.len(),
-                    "commoncrawl early stop: newest collections returned ample captures"
+                    "commoncrawl early stop: newest collections returned ample distinct JS URLs"
                 );
                 break;
             }
@@ -531,7 +548,7 @@ impl HistoricalSource for CommonCrawlClient {
                 .is_some_and(|year| (from_year..=to_year).contains(&year))
         });
 
-        let (snaps, locators) = select_snapshots(&all_rows, &host, max_snapshots);
+        let (snaps, locators) = select_snapshots(&all_rows, &host, max_snapshots, versions_per_url);
         {
             let mut map = self
                 .locators
@@ -922,25 +939,38 @@ fn is_status_200(status: &str) -> bool {
 
 /// Internal-map key for one snapshot.
 fn snapshot_key(snap: &SourceSnapshot) -> String {
-    format!("{}|{}", snap.timestamp, snap.original_url)
+    locator_key(&snap.timestamp, &snap.original_url, snap.digest.as_deref())
+}
+
+/// Locator-map key: `"{timestamp}|{original_url}|{digest}"` (digest =
+/// trimmed digest string, empty when `None`). The digest component
+/// keeps two same-second captures of one URL with different content
+/// from colliding on a single ranged-fetch locator.
+fn locator_key(timestamp: &str, original_url: &str, digest: Option<&str>) -> String {
+    format!(
+        "{}|{}|{}",
+        timestamp,
+        original_url,
+        digest.map(str::trim).unwrap_or_default()
+    )
 }
 
 /// Merge index rows from all collections/shapes into the snapshots
 /// to hunt: HTTP-200 JS captures in the target host tree with a
-/// valid ranged-fetch locator, newest capture per canonical URL,
-/// then deduped by content digest keeping the newest occurrence,
-/// sorted newest-first (URL tiebreak) and capped at
-/// `max_snapshots` (at least 1). Returns the snapshots plus the
+/// valid ranged-fetch locator, handed to the shared
+/// [`crate::engine::sources::rank::rank_candidates`] for
+/// multi-version retention + score ordering (top
+/// `max_snapshots` at least 1). Returns the snapshots plus the
 /// locator map entries (`filename`/`offset`/`length`) for the kept
-/// ones, keyed by `snapshot_key`.
+/// ones only, keyed by `snapshot_key`.
 fn select_snapshots(
     rows: &[IndexRow],
     host: &str,
     max_snapshots: usize,
+    versions_per_url: usize,
 ) -> (Vec<SourceSnapshot>, Vec<(String, Locator)>) {
-    // original_url -> (timestamp, digest, filename, offset, length)
-    type Best = (String, String, String, u64, u64);
-    let mut best: HashMap<String, Best> = HashMap::new();
+    let mut cands: Vec<crate::engine::sources::rank::Candidate> = Vec::new();
+    let mut locator_map: HashMap<String, Locator> = HashMap::new();
     for row in rows {
         if !is_js_row(row) {
             continue;
@@ -968,36 +998,59 @@ fn select_snapshots(
         if length == 0 {
             continue;
         }
-        let entry = best.entry(original).or_default();
-        if timestamp > entry.0 {
-            *entry = (timestamp, row.digest.clone(), filename, offset, length);
-        }
+        let mime_lower = row.mime.to_ascii_lowercase();
+        let mime_is_js = mime_lower.contains("javascript") || mime_lower.contains("ecmascript");
+        let has_js_extension = js_extension(&row.url);
+        let digest = {
+            let d = row.digest.trim();
+            (!d.is_empty()).then(|| d.to_string())
+        };
+        // Keyed exactly like `snapshot_key` so a kept candidate
+        // always resolves its locator in `fetch_text`.
+        locator_map.insert(
+            locator_key(&timestamp, &original, digest.as_deref()),
+            (filename, offset, length),
+        );
+        cands.push(crate::engine::sources::rank::Candidate {
+            source: "commoncrawl",
+            timestamp,
+            original_url: original.clone(),
+            group_key: crate::engine::sources::rank::group_key(&original),
+            digest,
+            mime_is_js,
+            has_js_extension,
+            capture_count: 1,
+            digest_group_size: 1,
+        });
     }
 
-    let mut items: Vec<(String, Best)> = best.into_iter().collect();
-    items.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
-    let mut seen_digests: HashSet<String> = HashSet::new();
-    items.retain(|(_, (_, digest, ..))| {
-        let digest = digest.trim();
-        digest.is_empty() || seen_digests.insert(digest.to_string())
-    });
-    items.truncate(max_snapshots.max(1));
+    let ranked = crate::engine::sources::rank::rank_candidates(
+        cands,
+        current_year(),
+        max_snapshots,
+        versions_per_url,
+    );
 
-    let mut snaps = Vec::with_capacity(items.len());
-    let mut locators = Vec::with_capacity(items.len());
-    for (original_url, (timestamp, digest, filename, offset, length)) in items {
-        let digest = {
-            let d = digest.trim();
-            (!d.is_empty()).then(|| d.to_string())
+    let mut snaps = Vec::with_capacity(ranked.len());
+    let mut locators = Vec::with_capacity(ranked.len());
+    for c in ranked {
+        let key = locator_key(&c.timestamp, &c.original_url, c.digest.as_deref());
+        // A kept candidate without a locator cannot be fetched;
+        // drop it defensively rather than returning an unfetchable
+        // snapshot.
+        let Some(locator) = locator_map.remove(&key) else {
+            continue;
         };
         let snap = SourceSnapshot {
             source: "commoncrawl",
-            timestamp,
-            original_url,
-            digest,
+            timestamp: c.timestamp,
+            original_url: c.original_url,
+            digest: c.digest,
             status: 200,
+            mime_is_js: c.mime_is_js,
+            has_js_extension: c.has_js_extension,
         };
-        locators.push((snapshot_key(&snap), (filename, offset, length)));
+        locators.push((snapshot_key(&snap), locator));
         snaps.push(snap);
     }
     (snaps, locators)
@@ -1278,8 +1331,34 @@ fn parse_http_payload(http: &[u8], cap: usize) -> Result<Vec<u8>> {
         bail!("embedded HTTP response is {status}, expected 200");
     }
     let headers = parse_headers(header_lines.as_bytes());
+    let is_html_ct = header_first(&headers, "content-type").is_some_and(|ct| {
+        let lower = ct.to_ascii_lowercase();
+        lower.contains("text/html") || lower.contains("application/xhtml")
+    });
+    // Framing happens first so the body check sees the real payload
+    // bytes (chunked / Content-Length), not the raw remainder.
     let payload = frame_http_body(&headers, rest).context("framing HTTP payload")?;
+    // An HTML Content-Type alone no longer refuses the payload: JS
+    // served under a (mislabelled) HTML type is hunted and the scan
+    // gate arbitrates content. Only HTML-CT *and* a markup-shaped
+    // body is refused early here.
+    if is_html_ct && body_looks_like_markup(&payload) {
+        bail!("refusing non-JS WARC payload Content-Type: text/html with markup body");
+    }
     decode_content_encoded(&headers, &payload, cap)
+}
+
+/// True when a payload head is markup-shaped: after leading
+/// whitespace/BOM-stripping over the first 1024 bytes it starts with
+/// `<`, or contains `<html` (case-insensitive) in that window. Lossy
+/// UTF-8 conversion keeps this panic-free on arbitrary bytes.
+fn body_looks_like_markup(body: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&body[..body.len().min(1024)]);
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('<') {
+        return true;
+    }
+    trimmed.to_ascii_lowercase().contains("<html")
 }
 
 /// Parse the status code out of `HTTP/1.1 200 OK` (or HTTP/2 forms
@@ -1445,6 +1524,64 @@ mod tests {
         out
     }
 
+    #[test]
+    fn parse_warc_payload_rejects_html_embedded_type() {
+        let http = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 29\r\n\r\n<html><body>404</body></html>";
+        let warc = warc_member(
+            "https://example.com/app.js",
+            "response",
+            "application/http",
+            http,
+        );
+        let err = parse_warc_payload(&warc, "https://example.com/app.js", 1 << 20)
+            .expect_err("HTML-typed WARC payload must be refused");
+        assert!(
+            format!("{err:#}").contains("non-JS WARC payload"),
+            "{err:#}"
+        );
+
+        // JavaScript-typed payloads still parse.
+        let http_js = http_response(200, b"console.log(1);", "", false);
+        let warc_js = warc_member(
+            "https://example.com/app.js",
+            "response",
+            "application/http",
+            &http_js,
+        );
+        let payload = parse_warc_payload(&warc_js, "https://example.com/app.js", 1 << 20)
+            .expect("JS payload parses");
+        assert_eq!(payload, b"console.log(1);");
+
+        // JS body under an HTML Content-Type now passes (the scan gate
+        // arbitrates); only HTML-CT + markup body is refused early.
+        let js_body = b"console.log(1);";
+        let mut html_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+            js_body.len()
+        )
+        .into_bytes();
+        html_head.extend_from_slice(js_body);
+        let warc_html_ct_js = warc_member(
+            "https://example.com/app.js",
+            "response",
+            "application/http",
+            &html_head,
+        );
+        let payload = parse_warc_payload(&warc_html_ct_js, "https://example.com/app.js", 1 << 20)
+            .expect("JS body under HTML CT parses");
+        assert_eq!(payload, js_body);
+
+        // Missing Content-Type still parses (sniffing upstream gates it).
+        let http_bare = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nconsole.log(1);";
+        let warc_bare = warc_member(
+            "https://example.com/app.js",
+            "response",
+            "application/http",
+            http_bare,
+        );
+        assert!(parse_warc_payload(&warc_bare, "https://example.com/app.js", 1 << 20).is_ok());
+    }
+
     // ---- NDJSON / collinfo parsing ---------------------------------
 
     #[test]
@@ -1567,7 +1704,10 @@ mod tests {
             good_row("https://example.com/app.js", "20200101120000", "D0"),
             good_row("https://example.com/app.js", "20240101120000", "D2"),
             good_row("https://example.com/app.js", "20220101120000", "D1"),
-            // Same digest as the winner under a second URL: deduped.
+            // Same digest as the app.js winner under a second URL: under
+            // ranked selection this is a distinct group, so it is kept
+            // (digest_score penalizes but does not drop cross-group
+            // duplicates at selection time).
             good_row("https://example.com/other.js", "20230101120000", "D2"),
             // Canonical variants of app.js collapse to one URL.
             good_row("HTTPS://EXAMPLE.COM/app.js#frag", "20210101120000", "D0b"),
@@ -1577,17 +1717,117 @@ mod tests {
                 "D0c",
             ),
         ];
-        let (snaps, locators) = select_snapshots(&rows, "example.com", 25);
-        assert_eq!(snaps.len(), 1, "{snaps:?}");
+        let (snaps, locators) = select_snapshots(&rows, "example.com", 25, 2);
+        // Ranked selection keeps the two newest distinct digests of
+        // app.js (2024 D2 + 2022 D1; the 2021/2020/2019 captures are
+        // dropped by the per-group version cap) plus other.js (2023 D2),
+        // which is a different group sharing digest D2.
+        assert_eq!(snaps.len(), 3, "{snaps:?}");
         assert_eq!(snaps[0].source, "commoncrawl");
         assert_eq!(snaps[0].original_url, "https://example.com/app.js");
         assert_eq!(snaps[0].timestamp, "20240101120000");
         assert_eq!(snaps[0].digest.as_deref(), Some("D2"));
         assert_eq!(snaps[0].status, 200);
-        assert_eq!(locators.len(), 1);
-        assert_eq!(locators[0].0, "20240101120000|https://example.com/app.js");
+        assert_eq!(snaps[1].original_url, "https://example.com/app.js");
+        assert_eq!(snaps[1].timestamp, "20220101120000");
+        assert_eq!(snaps[1].digest.as_deref(), Some("D1"));
+        assert_eq!(snaps[2].original_url, "https://example.com/other.js");
+        assert_eq!(snaps[2].timestamp, "20230101120000");
+        assert_eq!(snaps[2].digest.as_deref(), Some("D2"));
+        assert_eq!(locators.len(), 3);
+        for (snap, (key, _)) in snaps.iter().zip(&locators) {
+            assert_eq!(&snapshot_key(snap), key);
+        }
+        assert_eq!(
+            locators[0].0,
+            "20240101120000|https://example.com/app.js|D2"
+        );
         assert_eq!(locators[0].1.1, 100);
         assert_eq!(locators[0].1.2, 200);
+    }
+
+    #[test]
+    fn select_keeps_two_distinct_digests_per_url() {
+        let file = "crawl-data/CC-MAIN-2026-47/segments/1/warc/x.warc.gz";
+        let mk = |ts: &str, digest: &str, offset: u64| {
+            row(
+                "https://example.com/app.js",
+                ts,
+                "application/javascript",
+                "200",
+                digest,
+                file,
+                Some(offset),
+                Some(200),
+            )
+        };
+        let rows = vec![
+            mk("20190101120000", "D2019", 1),
+            mk("20210101120000", "D2021", 2),
+            mk("20240101120000", "D2024", 3),
+        ];
+        let (snaps, locators) = select_snapshots(&rows, "example.com", 25, 2);
+        // Ranked selection keeps the two newest distinct digests of the
+        // URL (2024 + 2021); the 2019 digest is dropped.
+        assert_eq!(snaps.len(), 2, "{snaps:?}");
+        assert_eq!(snaps[0].timestamp, "20240101120000");
+        assert_eq!(snaps[0].digest.as_deref(), Some("D2024"));
+        assert_eq!(snaps[1].timestamp, "20210101120000");
+        assert_eq!(snaps[1].digest.as_deref(), Some("D2021"));
+        // Locators stay aligned with the returned snapshots.
+        assert_eq!(locators.len(), 2);
+        for (snap, (key, _)) in snaps.iter().zip(&locators) {
+            assert_eq!(&snapshot_key(snap), key);
+        }
+        assert_eq!(
+            locators[0].0,
+            "20240101120000|https://example.com/app.js|D2024"
+        );
+        assert_eq!(locators[0].1.1, 3);
+        assert_eq!(
+            locators[1].0,
+            "20210101120000|https://example.com/app.js|D2021"
+        );
+        assert_eq!(locators[1].1.1, 2);
+    }
+
+    #[test]
+    fn select_keeps_same_ts_url_rows_with_distinct_digests() {
+        // Regression: locator keys used to be "{ts}|{url}", so two rows
+        // for the same capture second with different digests collided —
+        // the second overwrote the first's locator and one kept
+        // candidate was dropped as unfetchable.
+        let file = "crawl-data/CC-MAIN-2026-47/segments/1/warc/x.warc.gz";
+        let mk = |digest: &str, offset: u64| {
+            row(
+                "https://example.com/app.js",
+                "20240101120000",
+                "application/javascript",
+                "200",
+                digest,
+                file,
+                Some(offset),
+                Some(200),
+            )
+        };
+        let rows = vec![mk("D1", 111), mk("D2", 222)];
+        let (snaps, locators) = select_snapshots(&rows, "example.com", 25, 2);
+        assert_eq!(snaps.len(), 2, "{snaps:?}");
+        assert_eq!(locators.len(), 2);
+        let offset_for = |digest: &str| -> u64 {
+            let snap = snaps
+                .iter()
+                .find(|s| s.digest.as_deref() == Some(digest))
+                .unwrap_or_else(|| panic!("missing snap for {digest}"));
+            locators
+                .iter()
+                .find(|(k, _)| k == &snapshot_key(snap))
+                .unwrap_or_else(|| panic!("missing locator for {digest}"))
+                .1
+                .1
+        };
+        assert_eq!(offset_for("D1"), 111);
+        assert_eq!(offset_for("D2"), 222);
     }
 
     #[test]
@@ -1727,7 +1967,7 @@ mod tests {
                 Some(2),
             ),
         ];
-        let (snaps, _) = select_snapshots(&rows, "example.com", 25);
+        let (snaps, _) = select_snapshots(&rows, "example.com", 25, 2);
         let urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
         assert!(urls.contains(&"https://example.com/plain.js"), "{urls:?}");
         assert!(urls.contains(&"https://example.com/bundle"), "{urls:?}");
@@ -1756,7 +1996,7 @@ mod tests {
                 r
             })
             .collect();
-        let (snaps, locators) = select_snapshots(&rows, "example.com", 2);
+        let (snaps, locators) = select_snapshots(&rows, "example.com", 2, 2);
         assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].original_url, "https://example.com/a-new.js");
         assert_eq!(snaps[1].original_url, "https://example.com/z-new.js");
@@ -1787,11 +2027,71 @@ mod tests {
                 Some(4),
             ),
         ];
-        let (snaps, _) = select_snapshots(&rows, "example.com", 25);
+        let (snaps, _) = select_snapshots(&rows, "example.com", 25, 2);
         assert_eq!(snaps.len(), 2);
         // Cap 0 still yields one.
-        let (snaps, _) = select_snapshots(&rows, "example.com", 0);
+        let (snaps, _) = select_snapshots(&rows, "example.com", 0, 2);
         assert_eq!(snaps.len(), 1);
+    }
+
+    #[test]
+    fn select_keeps_mime_only_and_extension_only_rows() {
+        let file = "crawl-data/CC-MAIN-2026-47/segments/1/warc/x.warc.gz";
+        let rows = vec![
+            // Mime-only: JS mimetype, no `.js` path.
+            row(
+                "https://example.com/bundle",
+                "20240101120000",
+                "application/javascript",
+                "200",
+                "DMIME",
+                file,
+                Some(1),
+                Some(2),
+            ),
+            // Extension-only: `.js` path, non-JS mimetype.
+            row(
+                "https://example.com/legacy.js",
+                "20240101120000",
+                "text/plain",
+                "200",
+                "DEXT",
+                file,
+                Some(3),
+                Some(4),
+            ),
+        ];
+        let (snaps, locators) = select_snapshots(&rows, "example.com", 25, 2);
+        assert_eq!(snaps.len(), 2, "{snaps:?}");
+        assert_eq!(locators.len(), 2);
+        let by_url = |u: &str| {
+            snaps
+                .iter()
+                .find(|s| s.original_url == u)
+                .unwrap_or_else(|| panic!("missing snapshot for {u}"))
+        };
+        assert_eq!(
+            by_url("https://example.com/bundle").digest.as_deref(),
+            Some("DMIME")
+        );
+        assert_eq!(
+            by_url("https://example.com/legacy.js").digest.as_deref(),
+            Some("DEXT")
+        );
+        // Pins for the two flag computations threaded onto the candidates:
+        let mime_row = &rows[0];
+        let ext_row = &rows[1];
+        let mime_lower = mime_row.mime.to_ascii_lowercase();
+        assert!(mime_lower.contains("javascript") || mime_lower.contains("ecmascript"));
+        assert!(!js_extension(&mime_row.url));
+        let ext_lower = ext_row.mime.to_ascii_lowercase();
+        assert!(!(ext_lower.contains("javascript") || ext_lower.contains("ecmascript")));
+        assert!(js_extension(&ext_row.url));
+        // Flags carried onto the returned snapshots.
+        let mime_snap = by_url("https://example.com/bundle");
+        assert!(mime_snap.mime_is_js && !mime_snap.has_js_extension);
+        let ext_snap = by_url("https://example.com/legacy.js");
+        assert!(!ext_snap.mime_is_js && ext_snap.has_js_extension);
     }
 
     // ---- host / URL helpers ----------------------------------------
@@ -2204,6 +2504,8 @@ mod tests {
             original_url: "https://example.com/never-discovered.js".to_string(),
             digest: Some("D1".to_string()),
             status: 200,
+            mime_is_js: true,
+            has_js_extension: true,
         };
         // fetch on an un-discovered snapshot is an explicit error.
         let rt = tokio::runtime::Builder::new_current_thread()

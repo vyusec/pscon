@@ -40,9 +40,9 @@ pub fn write_reports(store: &Store, scan_id: Uuid, config: &Config) -> Result<Pa
     let report = ScanReport {
         schema_version: "1.0".into(),
         scan: scan.clone(),
-        assets,
-        endpoints,
-        secrets,
+        assets: assets.clone(),
+        endpoints: endpoints.clone(),
+        secrets: secrets.clone(),
         verifications,
         decisions,
         stats,
@@ -53,7 +53,26 @@ pub fn write_reports(store: &Store, scan_id: Uuid, config: &Config) -> Result<Pa
     let json_path = dir.join("report.json");
     std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)?;
 
-    let md = render_markdown(&report);
+    // Cross-version history artifact (Task 22): gated by
+    // recon.emit_version_history so cautious users can opt out;
+    // default on because masked-only AI-mining is the point.
+    let history_doc = if config.recon.emit_version_history {
+        let built = crate::engine::history::build(&assets, &endpoints, &secrets);
+        let doc = built.into_document(scan_id, chrono::Utc::now());
+        std::fs::write(
+            dir.join("versions.json"),
+            serde_json::to_string_pretty(&doc)?,
+        )?;
+        std::fs::write(
+            dir.join("versions.md"),
+            crate::engine::history::render_markdown(&doc),
+        )?;
+        Some(doc)
+    } else {
+        None
+    };
+
+    let md = render_markdown(&report, history_doc.as_ref());
     let md_path = dir.join("report.md");
     std::fs::write(&md_path, md)?;
 
@@ -69,7 +88,10 @@ pub fn write_reports(store: &Store, scan_id: Uuid, config: &Config) -> Result<Pa
     Ok(md_path)
 }
 
-fn render_markdown(report: &ScanReport) -> String {
+fn render_markdown(
+    report: &ScanReport,
+    history: Option<&crate::engine::history::HistoryDocument>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -233,6 +255,54 @@ fn render_markdown(report: &ScanReport) -> String {
         let _ = writeln!(out, "- **{}:** {}", escape_md(&kind), count);
     }
     let _ = writeln!(out);
+
+    // Version history: top cross-version events only (cap 50 rows
+    // total); full artifact lives in versions.json / versions.md.
+    if let Some(doc) = history {
+        let _ = writeln!(out, "## Version history");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Cross-version changes for this scan. Full timelines: `versions.json` (schema `schemas/history.v1.json`); rendered: `versions.md`. Secret values are masked."
+        );
+        let _ = writeln!(out);
+        let mut rows: Vec<String> = Vec::new();
+        for tl in &doc.timelines {
+            for c in &tl.endpoint_changes {
+                rows.push(format!(
+                    "- endpoint {} `{} {}` ({} -> {})",
+                    escape_md(&c.kind),
+                    escape_md(&c.method),
+                    escape_md_code(&c.normalized),
+                    escape_md(c.from_version.as_deref().unwrap_or("-")),
+                    escape_md(c.to_version.as_deref().unwrap_or("-"))
+                ));
+            }
+            for c in &tl.secret_changes {
+                rows.push(format!(
+                    "- secret {} `{}` {} [{} .. {}] ({})",
+                    escape_md(&c.kind),
+                    escape_md_code(&c.masked_value),
+                    escape_md(&c.rule_id),
+                    escape_md(&c.first_seen),
+                    escape_md(&c.last_seen),
+                    escape_md(&c.exposure_class)
+                ));
+            }
+        }
+        if rows.is_empty() {
+            let _ = writeln!(out, "No cross-version changes detected.");
+        } else {
+            let total = rows.len();
+            for row in rows.iter().take(50) {
+                let _ = writeln!(out, "{row}");
+            }
+            if total > 50 {
+                let _ = writeln!(out, "- _…and {} more (see `versions.json`)_", total - 50);
+            }
+        }
+        let _ = writeln!(out);
+    }
 
     let _ = writeln!(out, "---");
     let _ = writeln!(
@@ -592,6 +662,9 @@ mod tests {
                 path_template: format!("/api/{EVIL}"),
                 params: vec![],
                 source_asset: None,
+                origin: ORIGIN_ARCHIVE.into(),
+                archive_timestamp: Some("20240102030405".into()),
+                inferred_from: None,
                 source_line: None,
                 context: None,
                 role: format!("role{EVIL}"),
@@ -628,7 +701,7 @@ mod tests {
     #[test]
     fn markdown_escapes_pipes_newlines_and_backticks_in_cells() {
         let report = sample_report(evil_secret(Uuid::new_v4()));
-        let md = render_markdown(&report);
+        let md = render_markdown(&report, None);
         // No raw newline from a value survives inside a table row: every
         // line of the secrets/endpoint tables is a single physical line.
         for line in md.lines() {
@@ -874,5 +947,337 @@ mod tests {
         let report = sample_report(secret);
         assert_report_json_valid(&serde_json::to_value(&report).unwrap());
         let _ = VALIDATION_SKIPPED_CLIENT_SAFE;
+    }
+
+    /// Hand-check a serialized `HistoryDocument` against
+    /// `schemas/history.v1.json` (same hand-check style as
+    /// `assert_report_json_valid`: required keys + enum vocabularies).
+    fn assert_history_json_valid(v: &serde_json::Value) {
+        let obj = v.as_object().expect("history must be an object");
+        for field in [
+            "schema_version",
+            "scan_id",
+            "generated_at",
+            "timelines",
+            "unattributed",
+        ] {
+            assert!(obj.contains_key(field), "history missing {field}");
+        }
+        assert_eq!(obj["schema_version"], "1.0");
+        let timelines = obj["timelines"].as_array().expect("timelines array");
+        for tl in timelines {
+            let tl = tl.as_object().expect("timeline object");
+            for field in [
+                "group_key",
+                "versions",
+                "endpoint_changes",
+                "secret_changes",
+            ] {
+                assert!(tl.contains_key(field), "timeline missing {field}");
+            }
+            for ver in tl["versions"].as_array().expect("versions array") {
+                let vo = ver.as_object().expect("version object");
+                for field in ["timestamp", "origin", "sha256", "size"] {
+                    assert!(vo.contains_key(field), "version missing {field}");
+                }
+                assert!(ORIGINS.contains(&vo["origin"].as_str().unwrap()));
+            }
+            for change in tl["endpoint_changes"].as_array().expect("endpoint changes") {
+                let co = change.as_object().expect("endpoint change object");
+                for field in [
+                    "kind",
+                    "method",
+                    "methods_before",
+                    "methods_after",
+                    "normalized",
+                    "path_template",
+                    "from_version",
+                    "to_version",
+                    "role_before",
+                    "role_after",
+                ] {
+                    assert!(co.contains_key(field), "endpoint change missing {field}");
+                }
+                assert!(
+                    ["added", "removed", "method_changed", "role_changed"]
+                        .contains(&co["kind"].as_str().unwrap()),
+                    "bad endpoint change kind: {}",
+                    co["kind"]
+                );
+            }
+            for change in tl["secret_changes"].as_array().expect("secret changes") {
+                let co = change.as_object().expect("secret change object");
+                for field in [
+                    "kind",
+                    "rule_id",
+                    "masked_value",
+                    "exposure_class",
+                    "first_seen",
+                    "last_seen",
+                ] {
+                    assert!(co.contains_key(field), "secret change missing {field}");
+                }
+                assert!(
+                    ["appeared", "disappeared", "persisted"]
+                        .contains(&co["kind"].as_str().unwrap()),
+                    "bad secret change kind: {}",
+                    co["kind"]
+                );
+            }
+        }
+        let un = obj["unattributed"]
+            .as_object()
+            .expect("unattributed object");
+        assert!(un.contains_key("endpoints") && un.contains_key("secrets"));
+    }
+
+    #[test]
+    fn schemas_match_history_vocabulary() {
+        let history_schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../schemas/history.v1.json")).unwrap();
+        let origin_enum = &history_schema["properties"]["timelines"]["items"]["properties"]["versions"]
+            ["items"]["properties"]["origin"]["enum"];
+        let origins: Vec<&str> = origin_enum
+            .as_array()
+            .expect("origin enum array")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(origins, ORIGINS.to_vec());
+    }
+
+    fn history_fixture_config(dir: &std::path::Path) -> crate::core::Config {
+        let mut config = crate::core::Config::default();
+        config.general.data_dir = Some(dir.to_path_buf());
+        config
+    }
+
+    fn history_fixture_scan(store: &crate::core::Store, scan_id: Uuid) {
+        let app = "https://example.test/app.js";
+        let mk_asset = |origin: &str, ts: Option<&str>, size: usize| Asset {
+            id: Uuid::new_v4(),
+            scan_id,
+            url: app.into(),
+            kind: AssetKind::JavaScript,
+            content_type: Some("application/javascript".into()),
+            status: Some(200),
+            size,
+            sha256: Some(format!("sha-{origin}")),
+            source: None,
+            fetched_at: Utc::now(),
+            origin: origin.into(),
+            archive_timestamp: ts.map(str::to_string),
+        };
+        let mk_ep = |method: &str,
+                     normalized: &str,
+                     origin: &str,
+                     ts: Option<&str>,
+                     role: &str|
+         -> Endpoint {
+            Endpoint {
+                id: Uuid::new_v4(),
+                scan_id,
+                method: method.into(),
+                url: format!("https://example.test{normalized}"),
+                normalized: normalized.into(),
+                path_template: normalized.into(),
+                params: Vec::new(),
+                source_asset: Some(app.into()),
+                origin: origin.into(),
+                archive_timestamp: ts.map(str::to_string),
+                inferred_from: None,
+                source_line: None,
+                context: None,
+                role: role.into(),
+                sensitivity: 0.5,
+                auth_required: None,
+                verify_safe: None,
+                priority: 0.5,
+                confidence: 0.5,
+                provider: "heuristic".into(),
+                discovered_at: Utc::now(),
+            }
+        };
+        for asset in [
+            mk_asset(ORIGIN_ARCHIVE, Some("20190101120000"), 100),
+            mk_asset(ORIGIN_ARCHIVE, Some("20210101120000"), 200),
+            mk_asset(ORIGIN_LIVE, None, 300),
+        ] {
+            store.insert_asset(&asset).expect("insert asset");
+        }
+        for ep in [
+            mk_ep(
+                "GET",
+                "/api/items",
+                ORIGIN_ARCHIVE,
+                Some("20190101120000"),
+                "read",
+            ),
+            mk_ep(
+                "GET",
+                "/api/items",
+                ORIGIN_ARCHIVE,
+                Some("20210101120000"),
+                "read",
+            ),
+            mk_ep(
+                "POST",
+                "/api/v2/orders/{id}/cancel",
+                ORIGIN_ARCHIVE,
+                Some("20210101120000"),
+                "write",
+            ),
+            mk_ep("GET", "/api/items", ORIGIN_LIVE, None, "read"),
+        ] {
+            store.insert_endpoint(&ep).expect("insert endpoint");
+        }
+        // Raw credential assembled at runtime (like sources_e2e); only
+        // its masked form is ever stored.
+        let raw = format!("sk_{}{}", "live_", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let masked = crate::engine::hunter::secrets::mask(&raw);
+        for (origin, ts) in [
+            (ORIGIN_ARCHIVE, Some("20210101120000")),
+            (ORIGIN_LIVE, None),
+        ] {
+            store
+                .insert_secret(&SecretFinding {
+                    id: Uuid::new_v4(),
+                    scan_id,
+                    asset_url: app.into(),
+                    line: 1,
+                    column: 1,
+                    rule_id: "stripe_secret".into(),
+                    provider: "stripe".into(),
+                    description: "Stripe live secret key".into(),
+                    severity: "high".into(),
+                    masked_value: masked.clone(),
+                    entropy: 4.0,
+                    is_real: Some(true),
+                    risk: 0.9,
+                    validated: None,
+                    context: None,
+                    discovered_at: Utc::now(),
+                    origin: origin.into(),
+                    archive_timestamp: ts.map(str::to_string),
+                    original_url: Some(app.into()),
+                    exposure_class: "live_credential".into(),
+                    exposure_reason: "test".into(),
+                    validation_status: "not_checked".into(),
+                    validation_detail: String::new(),
+                })
+                .expect("insert secret");
+        }
+    }
+
+    #[test]
+    fn write_reports_emits_versions_json_and_md_validated_and_masked() {
+        let dir =
+            std::env::temp_dir().join(format!("pscon-history-report-test-{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = history_fixture_config(&dir);
+        let store = crate::core::Store::open(&dir.join("pscon.db")).expect("store");
+        let scan = store.create_scan("https://example.test/").expect("scan");
+        history_fixture_scan(&store, scan.id);
+        store
+            .finish_scan(
+                scan.id,
+                crate::core::model::ScanStatus::Completed,
+                &store.count_for_scan(scan.id).unwrap(),
+            )
+            .expect("finish");
+
+        let out = write_reports(&store, scan.id, &config).expect("write reports");
+        let report_dir = out.parent().expect("report dir").to_path_buf();
+
+        // Validated against schemas/history.v1.json by hand-check.
+        let versions_text =
+            std::fs::read_to_string(report_dir.join("versions.json")).expect("versions.json");
+        let versions: serde_json::Value =
+            serde_json::from_str(&versions_text).expect("versions json parses");
+        assert_history_json_valid(&versions);
+        assert_eq!(versions["scan_id"], scan.id.to_string());
+
+        let timelines = versions["timelines"].as_array().expect("timelines");
+        assert_eq!(timelines.len(), 1, "{versions}");
+        let tl = &timelines[0];
+        let labels: Vec<&str> = tl["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["timestamp"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, vec!["20190101120000", "20210101120000", "live"]);
+        let changes = tl["endpoint_changes"].as_array().unwrap();
+        let kinds: Vec<&str> = changes
+            .iter()
+            .map(|c| c["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "added").count(),
+            1,
+            "{changes:?}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "removed").count(),
+            1,
+            "{changes:?}"
+        );
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        let secret_changes = tl["secret_changes"].as_array().unwrap();
+        assert_eq!(secret_changes.len(), 1, "{secret_changes:?}");
+        assert_eq!(secret_changes[0]["kind"], "persisted");
+        assert_eq!(secret_changes[0]["first_seen"], "20210101120000");
+        assert_eq!(secret_changes[0]["last_seen"], "live");
+
+        // report.md carries the capped section + link.
+        let md = std::fs::read_to_string(report_dir.join("report.md")).expect("report.md");
+        assert!(md.contains("## Version history"), "{md}");
+        assert!(md.contains("versions.json"), "{md}");
+        assert!(md.contains("persisted"), "{md}");
+
+        // Secret-safety: raw assembled key absent from both artifacts.
+        let raw = format!("sk_{}{}", "live_", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let versions_md =
+            std::fs::read_to_string(report_dir.join("versions.md")).expect("versions.md");
+        assert!(
+            !versions_text.contains(&raw),
+            "versions.json leaked raw secret"
+        );
+        assert!(!versions_md.contains(&raw), "versions.md leaked raw secret");
+        assert!(!md.contains(&raw), "report.md leaked raw secret");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_reports_skips_versions_when_emit_disabled() {
+        let dir = std::env::temp_dir().join(format!("pscon-history-report-off-{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = history_fixture_config(&dir);
+        config.recon.emit_version_history = false;
+        let store = crate::core::Store::open(&dir.join("pscon.db")).expect("store");
+        let scan = store.create_scan("https://example.test/").expect("scan");
+        history_fixture_scan(&store, scan.id);
+        store
+            .finish_scan(
+                scan.id,
+                crate::core::model::ScanStatus::Completed,
+                &store.count_for_scan(scan.id).unwrap(),
+            )
+            .expect("finish");
+
+        let out = write_reports(&store, scan.id, &config).expect("write reports");
+        let report_dir = out.parent().expect("report dir");
+        assert!(
+            !report_dir.join("versions.json").exists(),
+            "versions.json must be absent when emit_version_history=false"
+        );
+        assert!(!report_dir.join("versions.md").exists());
+        let md = std::fs::read_to_string(report_dir.join("report.md")).expect("report.md");
+        assert!(!md.contains("## Version history"), "{md}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

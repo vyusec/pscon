@@ -160,6 +160,18 @@ pub struct Endpoint {
     pub path_template: String,
     pub params: Vec<String>,
     pub source_asset: Option<String>,
+    /// Historical provenance (mirrors `Asset`/`SecretFinding`): "live"
+    /// for current bundles, else the capturing source name.
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    /// Capture timestamp of the bundle this endpoint was seen in.
+    #[serde(default)]
+    pub archive_timestamp: Option<String>,
+    /// Evidence chain for inferred endpoints: JSON array of
+    /// `{rule, from_method, from_normalized, from_source_asset}`.
+    /// Empty/absent for directly observed endpoints.
+    #[serde(default)]
+    pub inferred_from: Option<String>,
     pub source_line: Option<u32>,
     pub context: Option<String>,
     pub role: String,

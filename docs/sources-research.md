@@ -13,8 +13,12 @@ strategy, fetch mechanics, failure mapping, rate limits, and scope rules.
 - Existing Wayback invariants to reuse, not reinvent (§0): a dedicated
   client that bypasses target scope only for the *archive host*, manual
   redirect following with per-hop revalidation, scope-check of the
-  *original* URL before any fetch, newest-per-URL + digest dedupe,
-  size-capped bodies refused (never hunted truncated), failures logged
+  *original* URL before any fetch, scored cross-source ranking via
+  `rank_candidates` (up to `recon.historical_versions_per_url` distinct
+  digests per URL group, default 2; identical (group, digest) fetched
+  once), a post-fetch payload gate rejecting
+  non-JS bodies before hunting, size-capped bodies refused (never hunted
+  truncated), failures logged
   and non-fatal to the scan.
 
 > Terminology: **CDX row** = one index record (one capture of one URL).
@@ -29,8 +33,8 @@ strategy, fetch mechanics, failure mapping, rate limits, and scope rules.
 | Piece (`archive.rs` / `scan.rs`) | Behaviour to mirror for new sources |
 |---|---|
 | `ArchiveClient::is_archive_url` + `get_final` | Dedicated reqwest client, `redirect::Policy::none()`, manual hops (max 5), every hop must stay HTTPS on the one archive host; refuse otherwise. |
-| `discover_js` | Prefix query `url={www-stripped-host}/*`, two shapes (server mime-filter + unfiltered with client-side `.js` filter), two-year windows newest-first, no server `collapse`, early-stop at 3000 rows. |
-| `select_snapshots` | Drop non-200, non-JS, bad timestamp, non-canonicalizable, out-of-host-tree; newest per canonical URL; digest dedupe (keep newest); sort newest-first; cap. |
+| `discover_js` | Prefix query `url={www-stripped-host}/*`, two shapes (server mime-filter + unfiltered with client-side `.js` filter), two-year windows newest-first, no server `collapse`, early-stop when distinct canonical JS URLs ≥ `max(4 × discovery pool, 500)`. |
+| `select_snapshots` | Drop non-200, non-JS, bad timestamp, non-canonicalizable, out-of-host-tree; then delegate to shared `rank_candidates` (keep ≤ `recon.historical_versions_per_url` (default 2) distinct digests per cache-buster-stripped URL group, within-source (group,digest) dedupe, score sort, cap; cross-source (group,digest) dedupe happens later in the scan-level global merge in `scan.rs`). Legacy per-source newest-only order is available via `recon.historical_ranking = "newest"`. |
 | `canonicalize_original` | Parse with `url` crate; http/https only; strip fragment + userinfo; lowercase host. Reuse verbatim. |
 | `fetch_snapshot` | Refuse truncated bodies; retry once on 429/5xx/interstitial/empty; never hunt partial. |
 | `hunt_archive` (`scan.rs`) | Scope filter *before* the semaphore batch; success-counted cap (`archive_max_snapshots`) with a wider discovery pool (`archive_discovery_size`, default 2×); per-snapshot timeout; findings tagged `origin="archive"`, `source="wayback:{ts}"`. |
@@ -253,13 +257,19 @@ General rules for both sources (mirror `discover_js`):
   (`host_belongs` against the *target* host, then `scope.is_allowed`
   before fetch) is authoritative. Never fetch an out-of-tree original.
 - **No server-side collapse** that keeps the oldest capture. Selection
-  (newest-per-URL, then digest dedupe, newest-first, cap) runs
-  client-side over merged rows, exactly like `select_snapshots`.
+  runs client-side over merged rows via the shared `rank_candidates`
+  (keep ≤ `recon.historical_versions_per_url` (default 2) distinct
+  digests per cache-buster-stripped URL group, score sort, cap), exactly
+  like `select_snapshots`; cross-source (group,digest) dedupe is applied
+  afterwards by the scan-level global merge in `scan.rs`.
+  Fetching is in global rank order; only payloads actually hunted
+  consume the shared cap (payload gate rejects non-JS bodies first).
 - Two shapes per window/collection (cheap filtered + unfiltered with
   client filter) — see per-source params below. Merge, dedupe rows by
   `(url, timestamp, digest)`.
-- Early-stop: once the newest windows/collections yield ample rows
-  (Wayback uses 3000), stop descending. With CC the budget is
+- Early-stop: once the newest windows/collections yield distinct
+  canonical JS URLs ≥ `max(4 × discovery pool, 500)`, stop descending.
+  With CC the budget is
   collections × pages — bound total index requests explicitly (§5).
 
 ### 2.1 Arquivo.pt
@@ -328,9 +338,8 @@ year-window idea, but collections are the unit):
    `id`, `cdx-api`, `from`, `to` (ISO timestamps).
 2. Select collections whose `[from,to]` interval **overlaps**
    `[from_year-01-01, to_year-12-31]`, newest first.
-3. Walk newest→oldest. Stop when: enough merged JS rows (early-stop
-   threshold, cf. Wayback 3000 raw rows — for CC use a *JS-row* count,
-   e.g. ≥ discovery pool × 4), or a request budget
+3. Walk newest→oldest. Stop when: distinct canonical JS URLs ≥
+   `max(4 × discovery pool, 500)` (early-stop threshold), or a request budget
    (`max_cc_index_requests`) is exhausted, or collections run out.
    404s (no captures / no filtered captures) are cheap confirmations,
    not failures — but each still costs a request; the budget is the
@@ -394,7 +403,8 @@ Rules that follow:
   (probed 204…5783 rows/page; mozilla 2024-10 = 5 pages ≈ 5.8k rows
   for one collection). Default: walk at most `max_cc_pages_per_collection`
   (suggest 2) pages per collection in Shape X, newest collections
-  first, stopping as soon as the JS-row early-stop trips. For huge
+  first, stopping as soon as the distinct-URL early-stop trips (≥
+  `max(4 × discovery pool, 500)` distinct canonical JS URLs). For huge
   hosts this samples the SURT-sorted head of the host (alphabetical
   path order, **not** newest-first) — acceptable as a fallback shape;
   Shape M is the precise one where it returns rows.
@@ -751,7 +761,8 @@ last, cap it hard, and never let its failures delay or fail the scan.
    *and* the host is small (showNumPages blocks ≤2).
 4. **Arquivo scan latency.** Mime prefix scans took 19–45 s (one 60 s
    timeout). With 2 shapes × ~15 windows worst case, Arquivo discovery
-   dominates scan wall-time. Mitigations: early-stop rows threshold,
+   dominates scan wall-time. Mitigations: distinct-URL early-stop
+   threshold (`max(4 × discovery pool, 500)` distinct canonical JS URLs),
    window narrowing on truncation, per-request 120 s timeout with
    window-skip on timeout. Open: measure on a large .pt host before
    tuning caps.

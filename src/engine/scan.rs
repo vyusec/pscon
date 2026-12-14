@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::{
-    Asset, AssetKind, Config, Endpoint, EventBus, Notifier, ScanEvent, ScanRecord, ScanSnapshot,
-    ScanStatus, Scope, SecretFinding, Store, Verification,
+    Asset, AssetKind, Config, Endpoint, EventBus, Notifier, ORIGIN_LIVE, ScanEvent, ScanRecord,
+    ScanSnapshot, ScanStatus, Scope, SecretFinding, Store, Verification,
 };
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
@@ -74,6 +74,20 @@ pub struct ScanOptions {
     /// never consume the budget. Candidates are spent on in descending
     /// risk order (the list is risk-sorted before verification).
     pub max_secret_verifications: usize,
+    /// Historical-JS selection strategy: "scored" (cross-source
+    /// ranking, default) or "newest" (legacy per-source newest-first).
+    /// Unknown values are treated as "scored" with a warning.
+    pub historical_ranking: String,
+    /// Max distinct digests retained per URL group during historical
+    /// selection (1 = newest-only; default 2). Threaded through
+    /// `discover_js` into provider selection and the cross-source merge.
+    pub historical_versions_per_url: usize,
+    /// Opt-in related-endpoint inference (Task 20). `false` (default)
+    /// disables generation entirely; `max_inferred_endpoints` = 0
+    /// also disables it regardless of this flag.
+    pub infer_related_endpoints: bool,
+    /// Cap on inferred endpoints stored per scan (Task 20).
+    pub max_inferred_endpoints: usize,
 }
 
 impl std::fmt::Debug for ScanOptions {
@@ -107,6 +121,13 @@ impl std::fmt::Debug for ScanOptions {
             .field("scan_pii", &self.scan_pii)
             .field("verify_secrets", &self.verify_secrets)
             .field("max_secret_verifications", &self.max_secret_verifications)
+            .field("historical_ranking", &self.historical_ranking)
+            .field(
+                "historical_versions_per_url",
+                &self.historical_versions_per_url,
+            )
+            .field("infer_related_endpoints", &self.infer_related_endpoints)
+            .field("max_inferred_endpoints", &self.max_inferred_endpoints)
             .finish()
     }
 }
@@ -143,6 +164,10 @@ impl ScanOptions {
             scan_pii: config.recon.scan_pii,
             verify_secrets: config.recon.verify_secrets,
             max_secret_verifications: config.recon.max_secret_verifications,
+            historical_ranking: config.recon.historical_ranking.clone(),
+            historical_versions_per_url: config.recon.historical_versions_per_url,
+            infer_related_endpoints: config.recon.infer_related_endpoints,
+            max_inferred_endpoints: config.recon.max_inferred_endpoints,
         }
     }
 }
@@ -170,6 +195,17 @@ fn secret_dedupe_key(candidate: &SecretCandidate, asset_url: &str, origin: &str)
     format!(
         "{}:{}:{}:{}:{}",
         candidate.rule_id, candidate.masked_value, candidate.line, asset_url, origin
+    )
+}
+
+/// Historical findings dedupe on the cache-buster-stripped group key so
+/// query variants of one file (`app.js?v=1` vs `app.js?v=2`) collapse
+/// to a single finding.
+fn historical_dedupe_key(candidate: &SecretCandidate, asset_url: &str, origin: &str) -> String {
+    let group = crate::engine::sources::rank::group_key(asset_url);
+    format!(
+        "{}:{}:{}:{}:{}",
+        candidate.rule_id, candidate.masked_value, candidate.line, group, origin
     )
 }
 
@@ -297,6 +333,62 @@ fn snapshot_in_scope(scope: &Scope, snap: &SourceSnapshot) -> bool {
     Url::parse(&snap.original_url)
         .map(|u| scope.is_allowed(&u))
         .unwrap_or(false)
+}
+
+/// Cheap JS-signal heuristic over the first 4 KiB: enough to rescue
+/// parseable-but-OXC-rejected dialects (loose scripts) while still
+/// rejecting prose/markup fragments in the historical content gate.
+fn looks_like_js(text: &str) -> bool {
+    let head: String = text.chars().take(4096).collect();
+    const SIGNALS: &[&str] = &[
+        "function",
+        "var ",
+        "let ",
+        "const ",
+        "=>",
+        "import ",
+        "export ",
+        "window.",
+        "document.",
+        "return ",
+    ];
+    SIGNALS.iter().filter(|s| head.contains(**s)).count() >= 2 || head.contains(';')
+}
+
+/// Fairness floor for the scored historical fetch order: take each
+/// contributing source's best (first in rank order) remaining
+/// candidate — in `SOURCE_PRIORITY` order — before the rest, in
+/// global rank order. Guarantees every source that produced
+/// in-scope candidates gets at least one fetch attempt before any
+/// source's tail fills the shared cap; a rejected head costs
+/// nothing (Task 7) and the next candidate simply moves up.
+fn fairness_interleave(
+    ranked: Vec<crate::engine::sources::rank::Candidate>,
+) -> Vec<crate::engine::sources::rank::Candidate> {
+    use crate::engine::sources::rank::SOURCE_PRIORITY;
+    let prio = |s: &'static str| {
+        SOURCE_PRIORITY
+            .iter()
+            .position(|p| *p == s)
+            .unwrap_or(usize::MAX)
+    };
+    // Index of each source's first (best) candidate in rank order.
+    let mut head_idx: Vec<usize> = Vec::new();
+    for (i, c) in ranked.iter().enumerate() {
+        if !head_idx.iter().any(|&j| ranked[j].source == c.source) {
+            head_idx.push(i);
+        }
+    }
+    head_idx.sort_by_key(|&i| prio(ranked[i].source));
+    let head_set: std::collections::HashSet<usize> = head_idx.iter().copied().collect();
+    let mut out: Vec<crate::engine::sources::rank::Candidate> =
+        head_idx.into_iter().map(|i| ranked[i].clone()).collect();
+    for (i, c) in ranked.into_iter().enumerate() {
+        if !head_set.contains(&i) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub struct ScanEngine {
@@ -547,7 +639,19 @@ impl ScanSession {
         self.seen_pages.insert(base.to_string());
         let extracted = parse::html::parse(html, base);
         self.process_extracted_origin(extracted, base, source.clone(), provenance);
-        self.add_endpoint(base, "GET", source, Some("page".into()));
+        let (origin, archive_timestamp) = match provenance {
+            Some(p) => (p.origin, Some(p.timestamp.to_string())),
+            None => (ORIGIN_LIVE, None),
+        };
+        self.add_endpoint_with_context(
+            base,
+            "GET",
+            source,
+            Some("page".into()),
+            None,
+            origin,
+            archive_timestamp,
+        );
     }
 
     fn ingest_text(&mut self, base: &Url, kind: AssetKind, text: &str, source: Option<String>) {
@@ -578,16 +682,12 @@ impl ScanSession {
         } else {
             extracted.clone()
         };
-        self.process_extracted(hunt_extracted, base, source.clone());
+        self.process_extracted_origin(hunt_extracted, base, source.clone(), provenance);
         if is_source_map {
             self.hunt_source_map_contents(&extracted, base, provenance);
         } else if Self::is_huntable_text_kind(kind) {
             self.scan_secrets_origin(base, text, provenance);
         }
-    }
-
-    fn process_extracted(&mut self, extracted: Extracted, base: &Url, source: Option<String>) {
-        self.process_extracted_origin(extracted, base, source, None);
     }
 
     fn process_extracted_origin(
@@ -605,12 +705,18 @@ impl ScanSession {
         for endpoint in extracted.endpoints {
             if let Ok(url) = self.resolve(&endpoint.url, base) {
                 let method = endpoint.method.as_deref().unwrap_or("GET");
+                let (origin, archive_timestamp) = match provenance {
+                    Some(p) => (p.origin, Some(p.timestamp.to_string())),
+                    None => (ORIGIN_LIVE, None),
+                };
                 self.add_endpoint_with_context(
                     &url,
                     method,
                     source.clone(),
                     endpoint.context.clone(),
                     endpoint.source_line,
+                    origin,
+                    archive_timestamp,
                 );
             }
         }
@@ -693,9 +799,10 @@ impl ScanSession {
         source: Option<String>,
         context: Option<String>,
     ) {
-        self.add_endpoint_with_context(url, method, source, context, None);
+        self.add_endpoint_with_context(url, method, source, context, None, ORIGIN_LIVE, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_endpoint_with_context(
         &mut self,
         url: &Url,
@@ -703,6 +810,30 @@ impl ScanSession {
         source: Option<String>,
         context: Option<String>,
         line: Option<u32>,
+        origin: &str,
+        archive_timestamp: Option<String>,
+    ) {
+        self.add_endpoint_provenance(
+            url,
+            method,
+            source,
+            context,
+            line,
+            origin,
+            archive_timestamp,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_endpoint_provenance(
+        &mut self,
+        url: &Url,
+        method: &str,
+        source: Option<String>,
+        context: Option<String>,
+        line: Option<u32>,
+        origin: &str,
+        archive_timestamp: Option<String>,
     ) {
         let normalizer = Normalizer::new(self.target.clone(), (*self.scope).clone());
         let raw = crate::engine::parse::ExtractedEndpoint {
@@ -714,7 +845,14 @@ impl ScanSession {
         let Some(normalized) = normalizer.normalize_endpoint(&raw, source.clone()) else {
             return;
         };
-        let key = format!("{} {}", normalized.method, normalized.normalized);
+        // Provenance-scoped dedupe key: live vs historical captures of
+        // the same endpoint (and distinct archive timestamps) coexist
+        // as separate rows instead of silently collapsing.
+        let ts_scope = archive_timestamp.as_deref().unwrap_or("");
+        let key = format!(
+            "{} {} {} {}",
+            normalized.method, normalized.normalized, origin, ts_scope
+        );
         if self.endpoints.contains_key(&key) {
             return;
         }
@@ -731,15 +869,17 @@ impl ScanSession {
             .unwrap_or(true);
         if normalized.method == "GET" && generic_context {
             let has_other_method = ["POST", "PUT", "PATCH", "DELETE"].iter().any(|method| {
-                self.endpoints
-                    .contains_key(&format!("{} {}", method, normalized.normalized))
+                self.endpoints.contains_key(&format!(
+                    "{} {} {} {}",
+                    method, normalized.normalized, origin, ts_scope
+                ))
             });
             if has_other_method {
                 return;
             }
         }
         if normalized.method != "GET" {
-            let get_key = format!("GET {}", normalized.normalized);
+            let get_key = format!("GET {} {} {}", normalized.normalized, origin, ts_scope);
             let remove_generic_get = self
                 .endpoints
                 .get(&get_key)
@@ -771,6 +911,9 @@ impl ScanSession {
             path_template: normalized.path_template,
             params: normalized.params,
             source_asset: source,
+            origin: origin.to_string(),
+            archive_timestamp,
+            inferred_from: None,
             source_line: normalized.source_line,
             context: normalized.context,
             role: heuristic.role,
@@ -847,6 +990,17 @@ impl ScanSession {
             self.options.scan_pii,
         );
         for candidate in candidates {
+            // Age discount (historical only): captured year read
+            // before `provenance` is matched below. Live findings
+            // (None) are never discounted.
+            let capture_age_years = provenance.map(|prov| {
+                crate::engine::archive::current_year().saturating_sub(
+                    prov.timestamp
+                        .get(..4)
+                        .and_then(|y| y.parse::<u32>().ok())
+                        .unwrap_or(crate::engine::archive::current_year()),
+                )
+            });
             let (origin, archive_ts, original_url) = match provenance {
                 Some(prov) => (
                     prov.origin.to_string(),
@@ -855,14 +1009,23 @@ impl ScanSession {
                 ),
                 None => ("live".to_string(), None, None),
             };
-            let key = secret_dedupe_key(&candidate, asset_url, &origin);
+            let key = if provenance.is_some() {
+                historical_dedupe_key(&candidate, asset_url, &origin)
+            } else {
+                secret_dedupe_key(&candidate, asset_url, &origin)
+            };
             if self.secrets.contains_key(&key) {
                 continue;
             }
             let classification = verifier::classify(&candidate);
             let heuristic = heuristic_secret(&candidate.severity, candidate.entropy);
-            let adjusted_risk =
+            let mut adjusted_risk =
                 verifier::adjusted_risk(heuristic.risk, &classification).clamp(0.0, 1.0);
+            if let Some(age_years) = capture_age_years {
+                // A credential in a 10-year-old capture is far less
+                // likely live than the same string in current code.
+                adjusted_risk = (adjusted_risk / (1.0 + 0.15 * age_years as f32)).clamp(0.0, 1.0);
+            }
             let is_real = if classification.class == verifier::CLASS_PLACEHOLDER {
                 Some(false)
             } else {
@@ -905,13 +1068,14 @@ impl ScanSession {
         }
     }
 
-    /// Opt-in historical hunting: discover captured JS for the target
-    /// host across every enabled source (archive / arquivo /
-    /// commoncrawl, in that order), fetch newest snapshot per unique
-    /// file, hunt secrets+PII in it. Findings are tagged with the
-    /// source origin + timestamp + original URL. A per-source failure
-    /// is logged and hunting continues with the remaining sources;
-    /// nothing here is fatal to the scan.
+    /// Opt-in historical hunting (legacy newest-first, per-source
+    /// sequential): discover captured JS for the target host across
+    /// every enabled source (archive / arquivo / commoncrawl, in that
+    /// order), fetch newest snapshot per unique file, hunt
+    /// secrets+PII in it. Findings are tagged with the source origin +
+    /// timestamp + original URL. A per-source failure is logged and
+    /// hunting continues with the remaining sources; nothing here is
+    /// fatal to the scan.
     ///
     /// Cap semantics: `archive_max_snapshots` is a SHARED success cap
     /// across all sources - it counts snapshots *successfully fetched
@@ -928,7 +1092,14 @@ impl ScanSession {
     /// Termination guard: each source's pool is finite (at most
     /// `archive_discovery_size` attempts per source), so permanently
     /// failing sources cannot loop.
-    async fn hunt_historical(&mut self) {
+    /// Legacy per-source sequential behavior, preserved for the
+    /// `historical_ranking = "newest"` rollback switch (Task 15).
+    /// Legacy dispatch order is preserved (sources queried and
+    /// fetched one at a time, in order), but discovery is the scored
+    /// selection (`historical_versions_per_url` applies), and the
+    /// shared payload gate plus cap-on-success accounting apply
+    /// exactly as in the scored path.
+    async fn hunt_historical_legacy(&mut self) {
         let sources = match &self.options.historical_sources_override {
             Some(list) => list.clone(),
             None => enabled_sources_from_config(&self.options, &self.config),
@@ -957,6 +1128,7 @@ impl ScanSession {
                     discovery,
                     self.config.recon.archive_from_year,
                     self.config.recon.archive_to_year,
+                    self.options.historical_versions_per_url,
                 )
                 .await
             {
@@ -1041,7 +1213,205 @@ impl ScanSession {
                             continue;
                         }
                     };
-                    self.record_historical_snapshot(&snap, &text);
+                    if self.record_historical_snapshot(&snap, &text) {
+                        hunted += 1;
+                    }
+                }
+            }
+        }
+        if hunted > 0 {
+            self.log(
+                "info",
+                format!("hunted {hunted} historical snapshot(s) (shared cap {cap})"),
+            );
+        }
+    }
+
+    /// Opt-in historical hunting, scored across all enabled sources:
+    /// discover captured JS from EVERY source first, merge + dedupe +
+    /// rank globally (`rank::rank_candidates`), apply the per-source
+    /// fairness floor (`fairness_interleave`), then fetch in that
+    /// order under the shared success cap. Findings are tagged with
+    /// the source origin + timestamp + original URL. A per-source
+    /// discovery failure is logged and hunting continues with the
+    /// remaining sources; nothing here is fatal to the scan.
+    /// `hunt_historical_legacy` (selected by
+    /// `recon.historical_ranking = "newest"`, Task 15) keeps the
+    /// legacy per-source sequential dispatch order; everything else
+    /// (scored discovery selection, shared payload gate,
+    /// cap-on-success accounting) is shared with this path.
+    ///
+    /// Cap semantics: `archive_max_snapshots` is a SHARED success cap
+    /// across all sources — it counts snapshots *successfully fetched
+    /// and hunted*, whichever source they came from. Failed fetches do
+    /// not consume the budget. Discovery asks each source for a wider
+    /// pool (`archive_discovery_size`, default 2x the cap) so a failure
+    /// can be replaced by the next-ranked alternate; remaining
+    /// candidates are not fetched once the cap is reached. Fetches run
+    /// concurrently bounded by the configured asset concurrency
+    /// (`general.concurrency`), same as live asset fetching, and each
+    /// snapshot fetch has its own wall-clock timeout.
+    ///
+    /// Termination guard: each source's pool is finite (at most
+    /// `archive_discovery_size` attempts per source), so permanently
+    /// failing sources cannot loop.
+    async fn hunt_historical(&mut self) {
+        if self.options.historical_ranking == "newest" {
+            return self.hunt_historical_legacy().await;
+        }
+        if self.options.historical_ranking != "scored" {
+            self.log(
+                "warn",
+                format!(
+                    "unknown historical_ranking {:?}; falling back to \"scored\"",
+                    self.options.historical_ranking
+                ),
+            );
+        }
+        let sources = match &self.options.historical_sources_override {
+            Some(list) => list.clone(),
+            None => enabled_sources_from_config(&self.options, &self.config),
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let cap = self.options.archive_max_snapshots.max(1);
+        let discovery = self.options.archive_discovery_size.max(cap).max(1);
+        let concurrency = self.config.general.concurrency.max(1);
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+
+        // Phase A: discover from every enabled source BEFORE fetching
+        // any, so the shared cap is spent by global rank, not source
+        // order. Scope is enforced here, before any fetch.
+        let mut pool: Vec<crate::engine::sources::rank::Candidate> = Vec::new();
+        let mut by_key: std::collections::HashMap<
+            String,
+            (Arc<dyn HistoricalSource>, SourceSnapshot),
+        > = std::collections::HashMap::new();
+        for source in &sources {
+            let name = source.name();
+            self.emit_stage(
+                "historical",
+                format!("querying {name} for captured JS of {}", self.target),
+                0.70,
+            );
+            let snaps = match source
+                .discover_js(
+                    &self.target,
+                    discovery,
+                    self.config.recon.archive_from_year,
+                    self.config.recon.archive_to_year,
+                    self.options.historical_versions_per_url,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    self.log(
+                        "warn",
+                        format!("{name} discovery failed for {}: {err}", self.target),
+                    );
+                    continue;
+                }
+            };
+            if snaps.is_empty() {
+                let _ = name;
+                continue;
+            }
+            for s in snaps {
+                if !snapshot_in_scope(&self.scope, &s) {
+                    continue;
+                }
+                let key = format!("{}|{}|{}", s.source, s.timestamp, s.original_url);
+                pool.push(crate::engine::sources::rank::Candidate {
+                    source: s.source,
+                    timestamp: s.timestamp.clone(),
+                    group_key: crate::engine::sources::rank::group_key(&s.original_url),
+                    original_url: s.original_url.clone(),
+                    digest: s.digest.clone(),
+                    mime_is_js: s.mime_is_js,
+                    has_js_extension: s.has_js_extension,
+                    capture_count: 1,
+                    digest_group_size: 1,
+                });
+                by_key.insert(key, (source.clone(), s));
+            }
+        }
+        if pool.is_empty() {
+            return;
+        }
+        let ranked = crate::engine::sources::rank::rank_candidates(
+            pool,
+            crate::engine::archive::current_year(),
+            discovery,
+            self.options.historical_versions_per_url,
+        );
+        let ordered = fairness_interleave(ranked);
+
+        // Phase B: fetch in rank order (with fairness heads first);
+        // only successful hunts consume the shared cap. Failed reads
+        // fall through to the next-ranked candidate.
+        let mut pending: VecDeque<(Arc<dyn HistoricalSource>, SourceSnapshot)> = ordered
+            .into_iter()
+            .filter_map(|c| {
+                by_key.remove(&format!("{}|{}|{}", c.source, c.timestamp, c.original_url))
+            })
+            .collect();
+        let mut hunted = 0usize;
+        while hunted < cap && !pending.is_empty() {
+            let batch_size = concurrency.min(pending.len());
+            let mut batch: Vec<(Arc<dyn HistoricalSource>, SourceSnapshot)> =
+                pending.drain(..batch_size).collect();
+            let mut futures = Vec::new();
+            for (source, snap) in batch.drain(..) {
+                let permit = semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("historical semaphore closed");
+                let snap_clone = snap.clone();
+                futures.push(async move {
+                    let _permit = permit;
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS),
+                        source.fetch_text(&snap_clone),
+                    )
+                    .await;
+                    (snap_clone, result)
+                });
+            }
+            let results = join_all(futures).await;
+            for (snap, result) in results {
+                if hunted >= cap {
+                    break;
+                }
+                let name = snap.source;
+                let text = match result {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(err)) => {
+                        self.log(
+                            "warn",
+                            format!(
+                                "{name} fetch failed {} @{}: {err}",
+                                snap.original_url, snap.timestamp
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(_elapsed) => {
+                        self.log(
+                            "warn",
+                            format!(
+                                "{name} fetch timed out {} @{} after {}s",
+                                snap.original_url,
+                                snap.timestamp,
+                                ARCHIVE_SNAPSHOT_FETCH_TIMEOUT_SECS
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                if self.record_historical_snapshot(&snap, &text) {
                     hunted += 1;
                 }
             }
@@ -1064,16 +1434,43 @@ impl ScanSession {
     ///
     /// Asset provenance: `origin` is the snapshot's source, the asset
     /// `source` is `"{source}:{timestamp}"`, and the content type is
-    /// `"application/javascript ({source})"`.
-    fn record_historical_snapshot(&mut self, snap: &SourceSnapshot, text: &str) {
+    /// `"application/javascript ({source})"`. Endpoints parsed from the
+    /// payload instead carry the asset `source` as the snapshot's
+    /// original URL, so history attribution (by source-asset URL group)
+    /// can match them to the stored asset version.
+    ///
+    /// Returns true only when the payload was actually recorded and
+    /// hunted; rejected payloads (non-JS gate, empty, out-of-scope)
+    /// return false so batch callers do not spend the shared success
+    /// cap on them.
+    fn record_historical_snapshot(&mut self, snap: &SourceSnapshot, text: &str) -> bool {
         let Ok(orig_url) = Url::parse(&snap.original_url) else {
-            return;
+            return false;
         };
         if !self.scope.is_allowed(&orig_url) {
-            return;
+            return false;
         }
-        if text.trim().is_empty() {
-            return;
+        // Content gate (before any asset insert): reused captured
+        // bytes that are markup/JSON/garbage — or text that neither
+        // parses as JS nor carries JS signals — are never hunted.
+        let kind = crate::engine::sources::payload::classify_payload(text, None);
+        let reject = match kind {
+            crate::engine::sources::payload::PayloadKind::JavaScript => {
+                !text.is_empty()
+                    && !crate::engine::parse::js::parses_as_javascript(text)
+                    && !looks_like_js(text)
+            }
+            _ => true,
+        };
+        if reject {
+            self.log(
+                "warn",
+                format!(
+                    "skipping non-JS historical payload {} @{}: {:?}",
+                    snap.original_url, snap.timestamp, kind
+                ),
+            );
+            return false;
         }
         let asset = Asset {
             id: Uuid::new_v4(),
@@ -1109,9 +1506,10 @@ impl ScanSession {
             &orig_url,
             AssetKind::JavaScript,
             text,
-            Some(format!("{}:{}", snap.source, snap.timestamp)),
+            Some(snap.original_url.clone()),
             Some(provenance),
         );
+        true
     }
 
     /// Single-snapshot path (scope-check, timed fetch, record). The
@@ -1162,7 +1560,7 @@ impl ScanSession {
                 return;
             }
         };
-        self.record_historical_snapshot(snap, &text);
+        let _ = self.record_historical_snapshot(snap, &text);
     }
 
     async fn drain_pages(&mut self) -> Result<()> {
@@ -1353,6 +1751,115 @@ impl ScanSession {
         }
     }
 
+    /// Task 20: generate related-endpoint candidates from the stored
+    /// observed inventory and store them as `inferred:<rule>` rows.
+    /// Generation is pure (`infer::generate`); every candidate is
+    /// re-normalized (scope-checked, noise-dropped) here before
+    /// storage. Provenance (`origin`/`archive_timestamp`) is copied
+    /// from the observed endpoint the candidate was derived from, and
+    /// the evidence chain lands in `inferred_from`.
+    fn infer_related_endpoints(&self) {
+        let observed = match self.store.endpoints_for_scan(self.scan_id) {
+            Ok(endpoints) => endpoints,
+            Err(err) => {
+                self.log(
+                    "warn",
+                    format!("related-endpoint inference skipped, load failed: {err}"),
+                );
+                return;
+            }
+        };
+        // Never generate from inferred rows (would chain guesses).
+        let observed: Vec<&Endpoint> = observed.iter().filter(|e| !is_inferred(e)).collect();
+        // Keyed by (method, normalized): the same normalized URL can
+        // exist under several methods, and provenance must come from
+        // the exact endpoint the candidate was derived from.
+        let by_normalized: HashMap<(String, &str), &Endpoint> = observed
+            .iter()
+            .map(|e| ((e.method.to_ascii_uppercase(), e.normalized.as_str()), *e))
+            .collect();
+        let candidates = crate::engine::infer::generate(
+            &clone_endpoints(&observed),
+            self.options.max_inferred_endpoints,
+        );
+        let normalizer = Normalizer::new(self.target.clone(), (*self.scope).clone());
+        let mut stored = 0usize;
+        for candidate in candidates {
+            if stored >= self.options.max_inferred_endpoints {
+                break;
+            }
+            let raw = crate::engine::parse::ExtractedEndpoint {
+                url: candidate.url.clone(),
+                method: Some(candidate.method.clone()),
+                source_line: None,
+                context: None,
+            };
+            let Some(normalized) =
+                normalizer.normalize_endpoint(&raw, candidate.from_source_asset.clone())
+            else {
+                continue; // out of scope or noise: drop silently
+            };
+            let source = by_normalized
+                .get(&(
+                    candidate.from_method.to_ascii_uppercase(),
+                    candidate.from_normalized.as_str(),
+                ))
+                .copied();
+            let heuristic = heuristic_endpoint(&normalized.url, &normalized.method);
+            let endpoint = Endpoint {
+                id: Uuid::new_v4(),
+                scan_id: self.scan_id,
+                method: normalized.method,
+                url: normalized.url,
+                normalized: normalized.normalized,
+                path_template: normalized.path_template,
+                params: normalized.params,
+                source_asset: candidate.from_source_asset.clone(),
+                origin: source
+                    .map(|s| s.origin.clone())
+                    .unwrap_or_else(|| "live".into()),
+                archive_timestamp: source.and_then(|s| s.archive_timestamp.clone()),
+                inferred_from: Some(
+                    json!([{
+                        "rule": candidate.rule,
+                        "from_method": candidate.from_method,
+                        "from_normalized": candidate.from_normalized,
+                        "from_source_asset": candidate.from_source_asset,
+                    }])
+                    .to_string(),
+                ),
+                source_line: None,
+                context: None,
+                role: heuristic.role,
+                sensitivity: heuristic.sensitivity,
+                auth_required: heuristic.auth_required,
+                verify_safe: heuristic.verify_safe,
+                priority: candidate.priority,
+                confidence: candidate.confidence,
+                provider: format!("inferred:{}", candidate.rule),
+                discovered_at: chrono::Utc::now(),
+            };
+            if let Err(err) = self.store.insert_endpoint(&endpoint) {
+                self.log("warn", format!("failed to store inferred endpoint: {err}"));
+                continue;
+            }
+            stored += 1;
+            self.events.scan(ScanEvent::Endpoint {
+                scan_id: self.scan_id,
+                endpoint,
+            });
+        }
+        if stored > 0 {
+            self.log(
+                "info",
+                format!(
+                    "inferred {stored} related endpoint(s) (budget {})",
+                    self.options.max_inferred_endpoints
+                ),
+            );
+        }
+    }
+
     async fn finalize(mut self) -> Result<ScanRecord> {
         self.emit_stage(
             "decisions",
@@ -1394,6 +1901,14 @@ impl ScanSession {
                 scan_id: self.scan_id,
                 endpoint: endpoint.clone(),
             });
+        }
+
+        // Task 20: related-endpoint inference. Runs AFTER observed
+        // endpoints are stored (so generation sees the full inventory
+        // incl. model triage) and BEFORE verification (so inferred
+        // candidates compete in priority order and get rescored).
+        if self.options.infer_related_endpoints && self.options.max_inferred_endpoints > 0 {
+            self.infer_related_endpoints();
         }
 
         let mut secrets: Vec<SecretFinding> = self.secrets.drain().map(|(_, v)| v).collect();
@@ -1600,10 +2115,19 @@ impl ScanSession {
                 break;
             }
             let method = endpoint.method.to_ascii_uppercase();
-            if endpoint.verify_safe == Some(false) {
+            // Task 20: inferred candidates are probed too — but only
+            // ever via the safe GET conversion below. Observed
+            // endpoints keep today's skip behavior exactly
+            // (verify_safe=false or a non-safe method without
+            // unsafe_verify).
+            let inferred = is_inferred(&endpoint);
+            if !inferred && endpoint.verify_safe == Some(false) {
                 continue;
             }
-            if !self.options.unsafe_verify && !safe_methods.iter().any(|m| m == &method) {
+            if !self.options.unsafe_verify
+                && !inferred
+                && !safe_methods.iter().any(|m| m == &method)
+            {
                 continue;
             }
             let Ok(url) = Url::parse(&endpoint.url) else {
@@ -1649,10 +2173,26 @@ impl ScanSession {
             if let Err(err) = self.store.insert_verification(&verification) {
                 self.log("warn", format!("failed to store verification: {err}"));
             }
+            let classification = verification.classification.clone();
             self.events.scan(ScanEvent::Verification {
                 scan_id: self.scan_id,
                 verification,
             });
+            // Task 20 rescoring: feed the verdict back into inferred
+            // endpoints only (observed rows keep today's behavior).
+            if inferred {
+                let (priority, confidence) =
+                    rescore_inferred(endpoint.priority, endpoint.confidence, &classification);
+                if let Err(err) =
+                    self.store
+                        .update_endpoint_verdict(endpoint.id, priority, confidence)
+                {
+                    self.log(
+                        "warn",
+                        format!("failed to rescore inferred endpoint: {err}"),
+                    );
+                }
+            }
         }
     }
 
@@ -1671,6 +2211,32 @@ impl ScanSession {
             level: level.to_string(),
             message,
         });
+    }
+}
+
+fn clone_endpoints(endpoints: &[&Endpoint]) -> Vec<Endpoint> {
+    endpoints.iter().map(|e| (*e).clone()).collect()
+}
+
+fn is_inferred(endpoint: &Endpoint) -> bool {
+    endpoint.provider.starts_with("inferred:")
+}
+
+/// Task 20 rescoring table (plan §Task 20): a live verdict promotes a
+/// confirmed relation and demotes a wrong guess. Applied to inferred
+/// endpoints only; observed rows are never rescored.
+fn rescore_inferred(priority: f32, confidence: f32, classification: &str) -> (f32, f32) {
+    match classification {
+        "accessible" | "accessible_html" => (
+            (priority * 1.5).clamp(0.0, 1.0),
+            (confidence + 0.3).clamp(0.0, 1.0),
+        ),
+        "auth_required" => (
+            (priority * 1.4).clamp(0.0, 1.0),
+            (confidence + 0.25).clamp(0.0, 1.0),
+        ),
+        "not_found" | "method_not_allowed" => (priority * 0.5, confidence * 0.5),
+        _ => (priority, confidence),
     }
 }
 
@@ -1786,6 +2352,45 @@ mod scan_tests {
     use crate::core::Scope as CoreScope;
     use crate::engine::hunter::secrets::SecretCandidate;
 
+    #[test]
+    fn fairness_interleave_puts_each_source_head_first_in_priority_order() {
+        use crate::engine::sources::rank::Candidate;
+        let cand = |source: &'static str, url: &str| Candidate {
+            source,
+            timestamp: "20240101120000".into(),
+            original_url: url.into(),
+            group_key: url.into(),
+            digest: None,
+            mime_is_js: true,
+            has_js_extension: true,
+            capture_count: 1,
+            digest_group_size: 1,
+        };
+        // Rank order deliberately interleaves sources; arquivo's best
+        // is at index 2, archive's best at 1, commoncrawl's at 3.
+        let ranked = vec![
+            cand("arquivo", "https://example.test/a-best.js"),
+            cand("archive", "https://example.test/w-best.js"),
+            cand("arquivo", "https://example.test/a-second.js"),
+            cand("commoncrawl", "https://example.test/c-best.js"),
+            cand("archive", "https://example.test/w-second.js"),
+        ];
+        let out = fairness_interleave(ranked);
+        let urls: Vec<&str> = out.iter().map(|c| c.original_url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.test/w-best.js",   // archive head (priority 0)
+                "https://example.test/a-best.js",   // arquivo head (priority 1)
+                "https://example.test/c-best.js",   // commoncrawl head (priority 2)
+                "https://example.test/a-second.js", // rest, rank order
+                "https://example.test/w-second.js",
+            ],
+            "{urls:?}"
+        );
+        assert_eq!(out.len(), 5, "no candidate lost or duplicated");
+    }
+
     fn test_candidate(rule: &str, raw: &str, line: u32) -> SecretCandidate {
         SecretCandidate {
             line,
@@ -1849,6 +2454,8 @@ mod scan_tests {
             original_url: original.into(),
             digest: None,
             status: 200,
+            mime_is_js: false,
+            has_js_extension: false,
         }
     }
 
@@ -1891,6 +2498,10 @@ mod scan_tests {
         config.recon.scan_pii = false;
         config.recon.verify_secrets = true;
         config.recon.max_secret_verifications = 3;
+        config.recon.historical_ranking = "newest".into();
+        config.recon.historical_versions_per_url = 3;
+        config.recon.infer_related_endpoints = true;
+        config.recon.max_inferred_endpoints = 7;
         let options = ScanOptions::from_config(&config);
         assert!(options.archive_enabled);
         assert!(options.arquivo_enabled);
@@ -1900,6 +2511,57 @@ mod scan_tests {
         assert!(options.verify_secrets);
         assert_eq!(options.max_secret_verifications, 3);
         assert_eq!(options.archive_discovery_size, 14);
+        assert_eq!(options.historical_ranking, "newest");
+        assert_eq!(options.historical_versions_per_url, 3);
+        assert!(options.infer_related_endpoints);
+        assert_eq!(options.max_inferred_endpoints, 7);
+    }
+
+    #[test]
+    fn rescore_inferred_table_and_clamp() {
+        // accessible: priority *1.5, confidence +0.3 (both clamped 0..1).
+        assert_eq!(rescore_inferred(0.4, 0.3, "accessible"), (0.6, 0.6));
+        assert_eq!(rescore_inferred(0.4, 0.3, "accessible_html"), (0.6, 0.6));
+        // auth_required: priority *1.4, confidence +0.25.
+        assert_eq!(rescore_inferred(0.4, 0.3, "auth_required"), (0.56, 0.55));
+        // not_found (and method_not_allowed): both halved.
+        assert_eq!(rescore_inferred(0.4, 0.3, "not_found"), (0.2, 0.15));
+        assert_eq!(
+            rescore_inferred(0.4, 0.3, "method_not_allowed"),
+            (0.2, 0.15)
+        );
+        // error / unrecognized verdicts: unchanged.
+        assert_eq!(rescore_inferred(0.4, 0.3, "error"), (0.4, 0.3));
+        assert_eq!(rescore_inferred(0.4, 0.3, "server_error"), (0.4, 0.3));
+        // Clamp: 0.9 * 1.5 = 1.35 -> 1.0; confidence 0.9 + 0.3 -> 1.0.
+        assert_eq!(rescore_inferred(0.9, 0.3, "accessible"), (1.0, 0.6));
+        assert_eq!(rescore_inferred(0.9, 0.9, "accessible"), (1.0, 1.0));
+    }
+
+    #[tokio::test]
+    async fn record_historical_snapshot_rejects_unparseable_no_signals_js() {
+        // Gate branch: payload classified JavaScript but OXC-unparseable
+        // AND without >=2 JS signals (and no ';') => rejected (false);
+        // the parseable sibling is accepted (true) so the branch
+        // distinction is pinned, not just the reject.
+        let mut session = test_session().await;
+        let bad = snapshot("archive", "20240101000000", "https://example.test/bad.js");
+        // "@@@ $$$ %%% ^^^" classifies JavaScript (not markup/JSON/
+        // garbage), has zero looks_like_js signals and no ';', and
+        // fails OXC parsing.
+        assert_eq!(
+            crate::engine::sources::payload::classify_payload("@@@ $$$ %%% ^^^", None),
+            crate::engine::sources::payload::PayloadKind::JavaScript
+        );
+        assert!(!looks_like_js("@@@ $$$ %%% ^^^"));
+        assert!(!crate::engine::parse::js::parses_as_javascript(
+            "@@@ $$$ %%% ^^^"
+        ));
+        assert!(!session.record_historical_snapshot(&bad, "@@@ $$$ %%% ^^^"));
+        assert_eq!(session.secrets.len(), 0, "rejected payload hunts nothing");
+
+        let good = snapshot("archive", "20240101000000", "https://example.test/good.js");
+        assert!(session.record_historical_snapshot(&good, "const x = fetch('/api/y')"));
     }
 
     #[test]
@@ -2223,6 +2885,181 @@ mod scan_tests {
         assert_eq!(
             arc.content_type.as_deref(),
             Some("application/javascript (archive)")
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_risk_decays_with_capture_age() {
+        // Task 11: the same credential in a 2011 capture must carry
+        // strictly lower risk than in a 2024 capture, and both stay
+        // positive (discount, not deletion).
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let js = format!("const k = '{stripe}';");
+        let mut session = test_session().await;
+        let old = snapshot("archive", "20110101000000", "https://example.test/old.js");
+        let new = snapshot("archive", "20240101000000", "https://example.test/new.js");
+        assert!(session.record_historical_snapshot(&old, &js));
+        assert!(session.record_historical_snapshot(&new, &js));
+        let risk = |url: &str| {
+            session
+                .secrets
+                .values()
+                .find(|f| f.asset_url == url)
+                .unwrap_or_else(|| panic!("finding for {url}"))
+                .risk
+        };
+        let (old_risk, new_risk) = (
+            risk("https://example.test/old.js"),
+            risk("https://example.test/new.js"),
+        );
+        assert!(old_risk > 0.0 && new_risk > 0.0, "{old_risk} vs {new_risk}");
+        assert!(
+            old_risk < new_risk,
+            "2011 capture risk {old_risk} must be below 2024 risk {new_risk}"
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_findings_dedupe_across_cache_buster_variants() {
+        // Task 12: ?v=1 / ?v=2 of one historical file collapse to one
+        // finding (group-key dedupe); the live path keeps them apart.
+        let stripe = format!("sk_live_{}", "51H7xK9mQ2vR8tY4wZ6pL3nB5rT8yU1iO");
+        let js = format!("const k = '{stripe}';");
+        let mut session = test_session().await;
+        let v1 = snapshot(
+            "archive",
+            "20240101000000",
+            "https://example.test/app.js?v=1",
+        );
+        let v2 = snapshot(
+            "archive",
+            "20240101000000",
+            "https://example.test/app.js?v=2",
+        );
+        assert!(session.record_historical_snapshot(&v1, &js));
+        assert!(session.record_historical_snapshot(&v2, &js));
+        assert_eq!(
+            session.secrets.len(),
+            1,
+            "cache-buster variants of one historical file = one finding: {:?}",
+            session.secrets.keys().collect::<Vec<_>>()
+        );
+        // Live path (no provenance): full-URL keys stay distinct.
+        let live_url = Url::parse("https://example.test/live.js?v=1").unwrap();
+        let live_url2 = Url::parse("https://example.test/live.js?v=2").unwrap();
+        session.ingest_text_origin(&live_url, AssetKind::JavaScript, &js, None, None);
+        session.ingest_text_origin(&live_url2, AssetKind::JavaScript, &js, None, None);
+        assert_eq!(
+            session.secrets.len(),
+            3,
+            "live variants remain distinct findings: {:?}",
+            session.secrets.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_live_and_historical_captures_coexist_in_session() {
+        // B2: the session dedupe key is provenance-scoped, so the same
+        // endpoint captured live and historically survives as two rows
+        // instead of the first capture swallowing the second.
+        let mut session = test_session().await;
+        let base = Url::parse("https://example.test/app.js").unwrap();
+        let js = "fetch('/api/items', { method: 'GET' });\n";
+        session.ingest_text_origin(&base, AssetKind::JavaScript, js, None, None);
+        let live = session
+            .endpoints
+            .get("GET https://example.test/api/items live ")
+            .expect("live endpoint row");
+        assert_eq!(live.origin, "live");
+        assert_eq!(live.archive_timestamp, None);
+        session.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            js,
+            None,
+            Some(prov(
+                "archive",
+                "20240101000000",
+                "https://example.test/app.js",
+            )),
+        );
+        assert_eq!(
+            session.endpoints.len(),
+            2,
+            "live + historical captures must coexist: {:?}",
+            session.endpoints.keys().collect::<Vec<_>>()
+        );
+        let hist = session
+            .endpoints
+            .get("GET https://example.test/api/items archive 20240101000000")
+            .expect("historical endpoint row");
+        assert_eq!(hist.origin, "archive");
+        assert_eq!(hist.archive_timestamp.as_deref(), Some("20240101000000"));
+        // Re-ingesting the same historical capture still dedupes.
+        session.ingest_text_origin(
+            &base,
+            AssetKind::JavaScript,
+            js,
+            None,
+            Some(prov(
+                "archive",
+                "20240101000000",
+                "https://example.test/app.js",
+            )),
+        );
+        assert_eq!(session.endpoints.len(), 2, "identical provenance dedupes");
+    }
+
+    #[tokio::test]
+    async fn inferred_noise_candidates_are_dropped_at_scan_level() {
+        // Out-of-scope inferred candidates cannot arise by construction
+        // (candidates inherit the observed endpoint's origin, which is
+        // in-scope), so the droppable half of the re-normalization gate
+        // is the normalizer noise filter: an observed `GET /img.png`
+        // endpoint generates a twin-method candidate whose normalized
+        // URL is noise, and it must be dropped by
+        // `infer_related_endpoints` — never stored. The ingest path
+        // applies the same filter, so this seeds the store directly
+        // (which is exactly what production inference reads) to pin
+        // the inference-side gate.
+        let mut session = test_session().await;
+        let observed = Endpoint {
+            id: Uuid::new_v4(),
+            scan_id: session.scan_id,
+            method: "GET".into(),
+            url: "https://example.test/img.png".into(),
+            normalized: "https://example.test/img.png".into(),
+            path_template: "/img.png".into(),
+            params: Vec::new(),
+            source_asset: Some("https://example.test/app.js".into()),
+            origin: "live".into(),
+            archive_timestamp: None,
+            inferred_from: None,
+            source_line: None,
+            context: None,
+            role: "api".into(),
+            sensitivity: 0.5,
+            auth_required: Some(false),
+            verify_safe: Some(true),
+            priority: 0.5,
+            confidence: 0.35,
+            provider: "heuristic".into(),
+            discovered_at: chrono::Utc::now(),
+        };
+        session
+            .store
+            .insert_endpoint(&observed)
+            .expect("seed observed endpoint");
+        session.options.infer_related_endpoints = true;
+        session.options.max_inferred_endpoints = 10;
+        session.infer_related_endpoints();
+        let stored = session
+            .store
+            .endpoints_for_scan(session.scan_id)
+            .expect("stored endpoints");
+        assert!(
+            stored.iter().all(|e| !e.provider.starts_with("inferred:")),
+            "noise candidate must be dropped, nothing inferred stored: {stored:?}"
         );
     }
 }

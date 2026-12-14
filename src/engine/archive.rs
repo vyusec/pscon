@@ -32,7 +32,7 @@
 //! providers should reuse them instead of duplicating subtly different
 //! copies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -55,10 +55,6 @@ pub(crate) const CDX_MAX_ATTEMPTS: u32 = 3;
 /// Per-request timeout for CDX calls (applied per redirect hop). CDX is
 /// slow even when healthy; this is intentionally generous.
 const CDX_TIMEOUT: Duration = Duration::from_secs(120);
-/// Stop descending into older windows once the newest windows have already
-/// returned this many raw rows: selection keeps the newest captures anyway,
-/// so older windows would only contribute low-rank tail entries.
-const CDX_EARLY_STOP_ROWS: usize = 3000;
 /// Even-year boundaries used to split the queried range into two-year
 /// windows (newest first). Smaller windows keep busy hosts under the CDX
 /// row limit instead of silently losing the tail of an oversized page.
@@ -78,6 +74,10 @@ pub struct ArchivedSnapshot {
     pub replay_url: String,
     pub status: u16,
     pub digest: Option<String>,
+    /// Capture mimetype said javascript/ecmascript (ranking certainty).
+    pub mime_is_js: bool,
+    /// Original URL path carries a JS extension (ranking certainty).
+    pub has_js_extension: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +125,10 @@ pub(crate) struct CappedBody {
 pub struct ArchiveClient {
     client: reqwest::Client,
     max_body_bytes: usize,
+    /// API base (`https://web.archive.org` in production). Tests point
+    /// this at a local stub via [`ArchiveClient::with_base_url`]; host
+    /// pinning always derives from it, never from response data.
+    pub(crate) base: Url,
 }
 
 impl ArchiveClient {
@@ -147,7 +151,39 @@ impl ArchiveClient {
         Ok(Self {
             client,
             max_body_bytes,
+            base: Url::parse("https://web.archive.org").expect("static archive base must parse"),
         })
+    }
+
+    /// Build a client against a custom base URL (tests/stubs). The base
+    /// must be http(s) with a host; pinning follows the base's
+    /// scheme/host/port exactly.
+    pub fn with_base_url(
+        user_agent: &str,
+        timeout_secs: u64,
+        max_body_bytes: usize,
+        base: Url,
+    ) -> Result<Self> {
+        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+            bail!("invalid archive base URL: {base}");
+        }
+        let mut client = Self::new(user_agent, timeout_secs, max_body_bytes)?;
+        client.base = base;
+        Ok(client)
+    }
+
+    /// True only for URLs on this client's configured base (scheme,
+    /// host, and port must match the base exactly).
+    fn allowed(&self, url: &Url) -> bool {
+        url.scheme() == self.base.scheme()
+            && url.port() == self.base.port()
+            && url.host_str().is_some_and(|h| {
+                normalize_host(h) == normalize_host(self.base.host_str().unwrap_or_default())
+            })
+    }
+
+    fn cdx_url(&self, base: &str, shape: CdxShape, from_year: u32, to_year: u32) -> Url {
+        build_cdx_url_at(&self.base, base, shape, from_year, to_year)
     }
 
     /// Fetch `url`, following up to [`MAX_REDIRECTS`] redirects manually.
@@ -160,7 +196,7 @@ impl ArchiveClient {
         url: &Url,
         timeout: Option<Duration>,
     ) -> Result<(Url, CappedBody)> {
-        if !is_archive_url(url) {
+        if !self.allowed(url) {
             bail!("refusing non-archive URL: {url}");
         }
         let mut current = url.clone();
@@ -192,7 +228,7 @@ impl ArchiveClient {
             let next = current
                 .join(location)
                 .with_context(|| format!("resolving archive redirect {location}"))?;
-            if !is_archive_url(&next) {
+            if !self.allowed(&next) {
                 bail!("refusing redirect off archive host: {next}");
             }
             debug!(from = %current, to = %next, "archive redirect");
@@ -244,7 +280,9 @@ impl ArchiveClient {
     /// selection towards ancient captures. Instead the uncollapsed rows
     /// from both shapes are merged and newest-per-URL selection runs
     /// client-side in `select_snapshots`. Descending stops early once the
-    /// newest windows returned `CDX_EARLY_STOP_ROWS` raw rows.
+    /// newest windows have returned enough *distinct* canonical JS URLs
+    /// (`max(4 × max_snapshots, 500)`): raw-row counts inflate with
+    /// duplicate shapes/windows and would starve older captures.
     ///
     /// Windows that fail or come back truncated are logged and skipped;
     /// if nothing at all was retrieved the error is explicit rather than
@@ -255,6 +293,7 @@ impl ArchiveClient {
         max_snapshots: usize,
         from_year: u32,
         to_year: u32,
+        versions_per_url: usize,
     ) -> Result<Vec<ArchivedSnapshot>> {
         let host = normalize_host(
             target
@@ -290,14 +329,33 @@ impl ArchiveClient {
         let mut all_rows: Vec<CdxRow> = Vec::new();
         let mut incomplete_windows = 0usize;
         let mut failed_windows = 0usize;
+        // Early-stop on *distinct* canonical JS URLs, not raw rows:
+        // duplicate shapes/windows inflate raw counts and starve older
+        // captures. Rows failing canonicalization are skipped by
+        // selection anyway, so only Ok canonicals count.
+        let mut distinct_js_urls: HashSet<String> = HashSet::new();
+        let stop_after = max_snapshots.saturating_mul(4).max(500);
         for &(wfrom, wto) in &windows {
             for shape in [CdxShape::Mime, CdxShape::Extension] {
-                let url = build_cdx_url(&base, shape, wfrom, wto);
+                let url = self.cdx_url(&base, shape, wfrom, wto);
                 match self.fetch_cdx_window(&url, &host).await {
                     Ok((rows, complete)) => {
                         debug!(host, wfrom, wto, shape = ?shape, rows = rows.len(), complete, "archive CDX window");
                         if !complete {
                             incomplete_windows += 1;
+                        }
+                        for row in &rows {
+                            // Count only rows selection would keep:
+                            // 200 + JS + plausible timestamp + in-tree,
+                            // mirroring `select_snapshots`.
+                            if is_status_200(&row.statuscode)
+                                && is_js_row(row)
+                                && normalize_timestamp(&row.timestamp).is_some()
+                                && let Some(canonical) = canonicalize_original(&row.original)
+                                && host_belongs(&canonical, &host)
+                            {
+                                distinct_js_urls.insert(canonical);
+                            }
                         }
                         all_rows.extend(rows);
                     }
@@ -307,11 +365,12 @@ impl ArchiveClient {
                     }
                 }
             }
-            if all_rows.len() >= CDX_EARLY_STOP_ROWS {
+            if distinct_js_urls.len() >= stop_after {
                 debug!(
                     host,
+                    distinct = distinct_js_urls.len(),
                     rows = all_rows.len(),
-                    "archive CDX early stop: newest windows returned ample captures"
+                    "archive CDX early stop: newest windows returned ample distinct JS URLs"
                 );
                 break;
             }
@@ -333,7 +392,13 @@ impl ArchiveClient {
             );
         }
 
-        let snaps = select_snapshots(&all_rows, &host, max_snapshots);
+        let snaps = select_snapshots(
+            &all_rows,
+            &host,
+            max_snapshots,
+            versions_per_url,
+            self.base.as_str(),
+        );
         debug!(host, snaps = snaps.len(), "archive snapshots selected");
         Ok(snaps)
     }
@@ -385,7 +450,7 @@ impl ArchiveClient {
     /// interstitials, empty bodies).
     pub async fn fetch_snapshot(&self, snap: &ArchivedSnapshot) -> Result<String> {
         let url = Url::parse(&snap.replay_url).context("invalid replay url")?;
-        if !is_archive_url(&url) {
+        if !self.allowed(&url) {
             bail!("refusing non-archive replay URL for {}", snap.original_url);
         }
         let mut last_reason = String::new();
@@ -398,7 +463,7 @@ impl ArchiveClient {
                     self.max_body_bytes
                 );
             }
-            if !is_archive_url(&final_url) {
+            if !self.allowed(&final_url) {
                 bail!(
                     "replay for {} redirected off archive.org: {final_url}",
                     snap.original_url
@@ -406,7 +471,9 @@ impl ArchiveClient {
             }
             if capped.status == 200 && !capped.body.is_empty() {
                 let text = String::from_utf8_lossy(&capped.body).into_owned();
-                if !looks_like_interstitial(&text) {
+                if crate::engine::sources::payload::classify_payload(&text, None)
+                    != crate::engine::sources::payload::PayloadKind::Markup
+                {
                     return Ok(text);
                 }
                 last_reason = "wayback returned an HTML interstitial".to_string();
@@ -438,7 +505,10 @@ pub(crate) fn normalize_host(host: &str) -> String {
 }
 
 /// True only for HTTPS URLs whose host is exactly `web.archive.org`
-/// (case- and trailing-dot-insensitive).
+/// (case- and trailing-dot-insensitive). Runtime pinning uses the
+/// client's configured base (`ArchiveClient::allowed`); this helper
+/// serves the production-host unit tests.
+#[cfg(test)]
 pub(crate) fn is_archive_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url
@@ -524,10 +594,25 @@ pub(crate) fn year_windows(from_year: u32, to_year: u32) -> Vec<(u32, u32)> {
     out
 }
 
-/// Build one CDX search URL for `base` (`www.`-stripped host) and window.
-/// No `collapse` parameter: see `discover_js`.
+/// Build one CDX search URL for `base` (`www.`-stripped host) and window
+/// against the production endpoint.
+#[cfg(test)]
 fn build_cdx_url(base: &str, shape: CdxShape, from_year: u32, to_year: u32) -> Url {
-    let mut url = Url::parse("https://web.archive.org/cdx/search/cdx")
+    let prod = Url::parse("https://web.archive.org").expect("static archive base must parse");
+    build_cdx_url_at(&prod, base, shape, from_year, to_year)
+}
+
+/// Build one CDX search URL against an explicit API base.
+/// No `collapse` parameter: see `discover_js`.
+fn build_cdx_url_at(
+    api_base: &Url,
+    base: &str,
+    shape: CdxShape,
+    from_year: u32,
+    to_year: u32,
+) -> Url {
+    let mut url = api_base
+        .join("/cdx/search/cdx")
         .expect("static CDX endpoint must parse");
     {
         let mut q = url.query_pairs_mut();
@@ -586,33 +671,8 @@ fn cdx_body_complete(body: &[u8]) -> bool {
 /// XML prolog followed by HTML. Byte-sliced lossily — never panics.
 fn is_wayback_interstitial(body: &[u8]) -> bool {
     let head = String::from_utf8_lossy(&body[..body.len().min(1024)]);
-    looks_like_interstitial(&head)
-}
-
-/// True when JS-looking text is actually a Wayback HTML interstitial.
-///
-/// The old check scanned the first 512 chars for `<html` anywhere, which
-/// false-positived on JS merely *mentioning* markup. Instead: the
-/// lowercased text (first 1024 *chars*, so multi-byte characters can
-/// never split a slice) must *start* with `<!doctype`/`<html`, or an
-/// `<?xml` prolog followed by `<html`, or contain "temporarily offline"
-/// in an HTML-looking context (leading `<`, or a "wayback" mention).
-/// A JS bundle that merely contains the string "<html" in a template
-/// literal later in the file is not flagged.
-fn looks_like_interstitial(text: &str) -> bool {
-    let head: String = text
-        .chars()
-        .take(1024)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let trimmed = head.trim_start();
-    if trimmed.starts_with("<!doctype") || trimmed.starts_with("<html") {
-        return true;
-    }
-    if trimmed.starts_with("<?xml") && head.contains("<html") {
-        return true;
-    }
-    head.contains("temporarily offline") && (trimmed.starts_with('<') || head.contains("wayback"))
+    crate::engine::sources::payload::classify_payload(&head, None)
+        == crate::engine::sources::payload::PayloadKind::Markup
 }
 
 /// Canonical form of an archived original URL, or `None` if it is not an
@@ -647,9 +707,19 @@ pub(crate) fn canonicalize_original(raw: &str) -> Option<String> {
 /// which capture is fetched. Unparseable originals fall back to the raw
 /// string (selection only ever passes canonical ones).
 pub fn replay_url(timestamp: &str, original: &str) -> String {
+    replay_url_at("https://web.archive.org", timestamp, original)
+}
+
+/// Wayback replay URL against an explicit API base (trimmed of trailing
+/// slashes): `{base}/web/{timestamp}if_/{canonical}`. Tests point the
+/// base at a local stub so discovery-built snapshots stay fetchable.
+pub(crate) fn replay_url_at(base: &str, timestamp: &str, original: &str) -> String {
     let original = canonicalize_original(original).unwrap_or_else(|| original.to_string());
     // `if_` = original bytes without Wayback's injected toolbar/banner.
-    format!("https://web.archive.org/web/{timestamp}if_/{original}")
+    format!(
+        "{}/web/{timestamp}if_/{original}",
+        base.trim_end_matches('/')
+    )
 }
 
 pub(crate) fn js_extension(original: &str) -> bool {
@@ -671,13 +741,20 @@ fn is_js_row(row: &CdxRow) -> bool {
 }
 
 /// Merge CDX rows from all windows/shapes into the snapshots to hunt:
-/// HTTP-200 JS captures in the target host tree, newest capture per
-/// canonical URL (raw string equality would miss case/port/fragment
-/// variants of the same file), then deduped by content digest keeping
-/// the newest occurrence, sorted newest-first (URL tiebreak for
-/// determinism) and capped at `max_snapshots` (at least 1).
-fn select_snapshots(rows: &[CdxRow], host: &str, max_snapshots: usize) -> Vec<ArchivedSnapshot> {
-    let mut best: HashMap<String, (String, String)> = HashMap::new();
+/// HTTP-200 JS captures in the target host tree, handed to the shared
+/// `rank_candidates` selection (newest capture per distinct digest per
+/// URL group — cache-buster variants group together — at most
+/// `versions_per_url` distinct digests, scored order, capped at
+/// `max_snapshots`). Canonicalizing before ranking groups
+/// case/port/fragment variants of the same file.
+fn select_snapshots(
+    rows: &[CdxRow],
+    host: &str,
+    max_snapshots: usize,
+    versions_per_url: usize,
+    base: &str,
+) -> Vec<ArchivedSnapshot> {
+    let mut cands: Vec<crate::engine::sources::rank::Candidate> = Vec::new();
     for row in rows {
         if !is_status_200(&row.statuscode) || !is_js_row(row) {
             continue;
@@ -691,35 +768,36 @@ fn select_snapshots(rows: &[CdxRow], host: &str, max_snapshots: usize) -> Vec<Ar
         if !host_belongs(&original, host) {
             continue;
         }
-        // Fixed-width timestamps compare correctly lexicographically.
-        let entry = best.entry(original).or_default();
-        if timestamp > entry.0 {
-            *entry = (timestamp, row.digest.clone());
-        }
-    }
-
-    let mut snaps: Vec<ArchivedSnapshot> = best
-        .into_iter()
-        .map(|(original_url, (timestamp, digest))| ArchivedSnapshot {
-            replay_url: replay_url(&timestamp, &original_url),
+        let mime = row.mimetype.to_ascii_lowercase();
+        cands.push(crate::engine::sources::rank::Candidate {
+            source: crate::core::model::ORIGIN_ARCHIVE,
+            group_key: crate::engine::sources::rank::group_key(&original),
             timestamp,
-            original_url,
-            status: 200,
-            digest: (!digest.is_empty()).then_some(digest),
-        })
-        .collect();
-    snaps.sort_by(|a, b| {
-        b.timestamp
-            .cmp(&a.timestamp)
-            .then_with(|| a.original_url.cmp(&b.original_url))
-    });
-    let mut seen_digests: HashSet<String> = HashSet::new();
-    snaps.retain(|s| match &s.digest {
-        Some(d) => seen_digests.insert(d.clone()),
-        None => true,
-    });
-    snaps.truncate(max_snapshots.max(1));
-    snaps
+            original_url: original,
+            digest: (!row.digest.is_empty()).then(|| row.digest.clone()),
+            mime_is_js: mime.contains("javascript") || mime.contains("ecmascript"),
+            has_js_extension: js_extension(&row.original),
+            capture_count: 1,
+            digest_group_size: 1,
+        });
+    }
+    crate::engine::sources::rank::rank_candidates(
+        cands,
+        current_year(),
+        max_snapshots,
+        versions_per_url,
+    )
+    .into_iter()
+    .map(|c| ArchivedSnapshot {
+        replay_url: replay_url_at(base, &c.timestamp, &c.original_url),
+        timestamp: c.timestamp,
+        original_url: c.original_url,
+        status: 200,
+        digest: c.digest,
+        mime_is_js: c.mime_is_js,
+        has_js_extension: c.has_js_extension,
+    })
+    .collect()
 }
 
 fn parse_cdx(body: &[u8]) -> Vec<CdxRow> {
@@ -1116,9 +1194,12 @@ mod tests {
 
     #[test]
     fn select_newest_per_url_wins_over_oldest() {
-        // Regression: with collapse=urlkey the server returned only the
-        // oldest row per URL; client-side selection must pick the newest
-        // capture actually present in the rows.
+        // Regression ( pre-ranking): with collapse=urlkey the server
+        // returned only the oldest row per URL; selection must surface the
+        // newest capture actually present in the rows. Under
+        // rank_candidates semantics the newest digest still ranks first,
+        // but the next distinct digest is now kept too (2 per URL) — the
+        // newest-only `len == 1` expectation is deliberately replaced.
         let rows = vec![
             row(
                 "20200101120000",
@@ -1142,10 +1223,12 @@ mod tests {
                 "D1",
             ),
         ];
-        let snaps = select_snapshots(&rows, "example.com", 25);
-        assert_eq!(snaps.len(), 1);
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
+        assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].timestamp, "20240101120000");
         assert_eq!(snaps[0].digest.as_deref(), Some("D2"));
+        assert_eq!(snaps[1].timestamp, "20220101120000");
+        assert_eq!(snaps[1].digest.as_deref(), Some("D1"));
         assert_eq!(
             snaps[0].replay_url,
             "https://web.archive.org/web/20240101120000if_/https://example.com/app.js"
@@ -1168,12 +1251,59 @@ mod tests {
                 "D1",
             ),
         ];
-        assert_eq!(select_snapshots(&rows, "example.com", 25).len(), 1);
+        assert_eq!(
+            select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn select_keeps_two_distinct_digests_per_url() {
+        // New semantics (rank_candidates): per URL group keep the newest
+        // capture of each distinct digest, up to DEFAULT_VERSIONS_PER_URL
+        // (2) — a secret removed after 2021 is still hunted.
+        let rows = vec![
+            row(
+                "20190101120000",
+                "https://example.com/app.js",
+                "200",
+                "text/javascript",
+                "D2019",
+            ),
+            row(
+                "20240101120000",
+                "https://example.com/app.js",
+                "200",
+                "text/javascript",
+                "D2024",
+            ),
+            row(
+                "20210101120000",
+                "https://example.com/app.js",
+                "200",
+                "text/javascript",
+                "D2021",
+            ),
+        ];
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
+        let digests: Vec<Option<&str>> = snaps.iter().map(|s| s.digest.as_deref()).collect();
+        assert_eq!(
+            digests,
+            vec![Some("D2024"), Some("D2021")],
+            "keeps newest two distinct digests, drops third: {digests:?}"
+        );
+        assert_eq!(snaps[0].timestamp, "20240101120000");
+        assert_eq!(snaps[1].timestamp, "20210101120000");
     }
 
     #[test]
     fn select_dedupes_by_content_keeping_newest() {
-        // Same content digest under two URLs: hunt the newer capture once.
+        // Same content digest under two different URLs (different
+        // groups): under rank_candidates semantics cross-group digest
+        // dedupe no longer applies at selection — digest_score only
+        // penalizes the shared digest — so BOTH captures are kept,
+        // newest first. (Old behavior kept only the newest occurrence;
+        // that expectation is deliberately replaced.)
         let rows = vec![
             row(
                 "20220101120000",
@@ -1190,11 +1320,12 @@ mod tests {
                 "SAME",
             ),
         ];
-        let snaps = select_snapshots(&rows, "example.com", 25);
-        assert_eq!(snaps.len(), 1);
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
+        assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].original_url, "https://example.com/new-name.js");
+        assert_eq!(snaps[1].original_url, "https://example.com/old-name.js");
 
-        // Reversed ages: the other URL is the newer occurrence.
+        // Reversed ages: the other URL is now the newest occurrence.
         let rows = vec![
             row(
                 "20240101120000",
@@ -1211,9 +1342,10 @@ mod tests {
                 "SAME",
             ),
         ];
-        let snaps = select_snapshots(&rows, "example.com", 25);
-        assert_eq!(snaps.len(), 1);
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
+        assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].original_url, "https://example.com/old-name.js");
+        assert_eq!(snaps[1].original_url, "https://example.com/new-name.js");
 
         // Missing digests never dedupe against each other.
         let rows = vec![
@@ -1232,7 +1364,10 @@ mod tests {
                 "",
             ),
         ];
-        assert_eq!(select_snapshots(&rows, "example.com", 25).len(), 2);
+        assert_eq!(
+            select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org").len(),
+            2
+        );
     }
 
     #[test]
@@ -1325,13 +1460,34 @@ mod tests {
                 "DB",
             ),
         ];
-        let snaps = select_snapshots(&rows, "example.com", 25);
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
         let urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
         assert!(urls.contains(&"https://example.com/plain.js"), "{urls:?}");
         assert!(urls.contains(&"https://example.com/bundle"), "{urls:?}");
         assert!(urls.contains(&"https://cdn.example.com/lib.js"), "{urls:?}");
         assert!(urls.contains(&"https://example.com/spaced.js"), "{urls:?}");
         assert_eq!(snaps.len(), 4, "{urls:?}");
+
+        // Ranking certainty metadata (Task 4): mime-only, extension-only,
+        // and both-signals rows carry their components through selection.
+        let by_url = |u: &str| {
+            snaps
+                .iter()
+                .find(|s| s.original_url == u)
+                .unwrap_or_else(|| panic!("missing snapshot for {u}"))
+        };
+        let bundle = by_url("https://example.com/bundle");
+        assert!(bundle.mime_is_js, "mime-only row: {:?}", bundle);
+        assert!(!bundle.has_js_extension, "mime-only row: {:?}", bundle);
+        let plain = by_url("https://example.com/plain.js");
+        assert!(!plain.mime_is_js, "extension-only row: {:?}", plain);
+        assert!(plain.has_js_extension, "extension-only row: {:?}", plain);
+        let lib = by_url("https://cdn.example.com/lib.js");
+        assert!(
+            lib.mime_is_js && lib.has_js_extension,
+            "both signals: {:?}",
+            lib
+        );
     }
 
     #[test]
@@ -1369,7 +1525,7 @@ mod tests {
                 "D4",
             ),
         ];
-        let snaps = select_snapshots(&rows, "www.example.com", 25);
+        let snaps = select_snapshots(&rows, "www.example.com", 25, 2, "https://web.archive.org");
         let urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
         assert!(urls.contains(&"https://www.example.com/www.js"), "{urls:?}");
         assert!(
@@ -1386,7 +1542,11 @@ mod tests {
     #[test]
     fn select_canonicalizes_variants_to_one_url() {
         // Same file under case/port/fragment/userinfo variants: one
-        // snapshot, canonical URL, newest capture.
+        // canonical URL. Under rank_candidates semantics the newest
+        // distinct digest ranks first and the next distinct digest is
+        // kept too (2 per URL group), so the newest-only `len == 1`
+        // expectation is deliberately replaced; canonicalization itself
+        // is unchanged (single canonical URL, newest capture first).
         let rows = vec![
             row(
                 "20200101120000",
@@ -1410,10 +1570,14 @@ mod tests {
                 "D1",
             ),
         ];
-        let snaps = select_snapshots(&rows, "example.com", 25);
-        assert_eq!(snaps.len(), 1);
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
+        assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].original_url, "https://example.com/app.js");
+        assert_eq!(snaps[1].original_url, "https://example.com/app.js");
         assert_eq!(snaps[0].timestamp, "20240101120000");
+        assert_eq!(snaps[0].digest.as_deref(), Some("D2"));
+        assert_eq!(snaps[1].timestamp, "20220101120000");
+        assert_eq!(snaps[1].digest.as_deref(), Some("D1"));
         assert_eq!(snaps[0].status, 200);
     }
 
@@ -1449,7 +1613,7 @@ mod tests {
                 "D4",
             ),
         ];
-        let snaps = select_snapshots(&rows, "example.com", 25);
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
         let urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
         // Newest first; equal timestamps break ties by URL ascending.
         assert_eq!(
@@ -1462,60 +1626,16 @@ mod tests {
             ]
         );
         // Cap keeps the newest entries.
-        let snaps = select_snapshots(&rows, "example.com", 2);
+        let snaps = select_snapshots(&rows, "example.com", 2, 2, "https://web.archive.org");
         assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].original_url, "https://example.com/a-new.js");
         // Cap of 0 still yields one (max(1) guard, as before).
-        assert_eq!(select_snapshots(&rows, "example.com", 0).len(), 1);
+        assert_eq!(
+            select_snapshots(&rows, "example.com", 0, 2, "https://web.archive.org").len(),
+            1
+        );
         // No rows, no snapshots.
-        assert!(select_snapshots(&[], "example.com", 25).is_empty());
-    }
-
-    #[test]
-    fn interstitial_detection_prefix_based() {
-        // Genuine Wayback interstitial shapes.
-        assert!(looks_like_interstitial(
-            "<!DOCTYPE html><html><head><title>Wayback Machine</title>"
-        ));
-        assert!(looks_like_interstitial(
-            "  \n\t<HTML lang=\"en\"><body>temporarily offline"
-        ));
-        assert!(looks_like_interstitial(
-            "<?xml version=\"1.0\"?><html><body>offline</body></html>"
-        ));
-        assert!(looks_like_interstitial(
-            "<html><body>Wayback is temporarily offline, retrying..."
-        ));
-        assert!(is_wayback_interstitial(
-            b"<html><head><title>Wayback Machine</title></head>"
-        ));
-
-        // Ordinary JS that merely mentions markup later is not flagged.
-        assert!(!looks_like_interstitial(
-            "const tpl = \"<html><body>hi</body></html>\"; export default tpl;"
-        ));
-        assert!(!looks_like_interstitial(
-            "(()=>{const s=\"<!doctype deadbeef>\";})();"
-        ));
-        // The outage phrase inside a JS error string, without HTML
-        // context, is not enough (documented trade-off).
-        assert!(!looks_like_interstitial(
-            "const msg = \"service temporarily offline, please retry\";"
-        ));
-        assert!(!looks_like_interstitial("(()=>{\"use strict\";})();"));
-        assert!(!looks_like_interstitial(""));
-        assert!(!is_wayback_interstitial(b"[[\"2024\"]]"));
-    }
-
-    #[test]
-    fn interstitial_detection_survives_multibyte_boundary() {
-        // Regression: the old check sliced text[..512] by bytes and could
-        // panic when a multi-byte char straddled byte 512. U+00FC (2 bytes)
-        // placed so byte 512 splits it must not panic and must not flag.
-        let text = format!("{}ü{}", "a".repeat(511), "b".repeat(600));
-        assert!(!looks_like_interstitial(&text));
-        let bytes = text.as_bytes();
-        assert!(!is_wayback_interstitial(bytes));
+        assert!(select_snapshots(&[], "example.com", 25, 2, "https://web.archive.org").is_empty());
     }
 
     #[test]
@@ -1578,5 +1698,94 @@ mod tests {
         assert!(!check("https://example.com/web/x"));
         // Userinfo does not change the host the request goes to.
         assert!(check("https://user@web.archive.org/web/x"));
+    }
+
+    #[test]
+    fn busy_host_fixture_selection_keeps_newest_two_digests() {
+        // Fixture-driven: tests/fixtures/historical/busy_host_rows.json
+        // is shaped like CDX JSON objects (timestamp/original/
+        // statuscode/mimetype/digest) — 40 rows for example.com hosts.
+        // Map each object into a CdxRow (the struct has no Deserialize
+        // impl, so parse via serde_json::Value like parse_cdx's cells),
+        // then run the real Wayback selection path (host tree + status
+        // + JS filters, shared ranking, cap 25, versions 2).
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/historical/busy_host_rows.json");
+        let text = std::fs::read_to_string(&path).expect("busy_host_rows.json fixture");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("fixture JSON array");
+        let arr = value.as_array().expect("fixture is a JSON array");
+        assert_eq!(arr.len(), 40, "fixture row count");
+        let get = |row: &serde_json::Value, key: &str| -> String {
+            row.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let rows: Vec<CdxRow> = arr
+            .iter()
+            .map(|r| CdxRow {
+                timestamp: get(r, "timestamp"),
+                original: get(r, "original"),
+                statuscode: get(r, "statuscode"),
+                mimetype: get(r, "mimetype"),
+                digest: get(r, "digest"),
+            })
+            .collect();
+        let snaps = select_snapshots(&rows, "example.com", 25, 2, "https://web.archive.org");
+        // Cap honored (fixture has 31 distinct 200 groups > cap 25).
+        assert!(snaps.len() <= 25, "cap 25: {} snaps", snaps.len());
+        // Per-group invariant over the full fixture selection: no group
+        // keeps more than `versions_per_url` (2) snapshots.
+        let mut per_group: std::collections::HashMap<String, usize> = Default::default();
+        for s in &snaps {
+            *per_group
+                .entry(crate::engine::sources::rank::group_key(&s.original_url))
+                .or_default() += 1;
+        }
+        assert!(
+            per_group.values().all(|&n| n <= 2),
+            "per-group versions cap: {per_group:?}"
+        );
+        // Out-of-tree evil.com row (DEVILAPP) excluded.
+        assert!(
+            snaps.iter().all(|s| !s.original_url.contains("evil.com")),
+            "evil.com row must be excluded: {:?}",
+            snaps.iter().map(|s| &s.original_url).collect::<Vec<_>>()
+        );
+        // 404-status row (/js/missing.js) excluded.
+        assert!(
+            snaps.iter().all(|s| !s.original_url.contains("missing.js")),
+            "404 row must be excluded"
+        );
+        // Exact version selection on the app.js group alone: three
+        // distinct digests (2019 D2019APP, 2021 D2021APP, 2024
+        // D2024APP) plus ?v= cache-buster variants of D2024APP —
+        // exactly the newest two digests survive, newest first (the
+        // ?v=2 capture at 20240915120000 is the newest D2024APP row).
+        let app_rows: Vec<CdxRow> = rows
+            .iter()
+            .filter(|r| {
+                r.original == "https://example.com/app.js"
+                    || r.original.starts_with("https://example.com/app.js?")
+            })
+            .cloned()
+            .collect();
+        let app = select_snapshots(&app_rows, "example.com", 25, 2, "https://web.archive.org");
+        assert_eq!(app.len(), 2, "app.js group keeps 2: {app:?}");
+        assert_eq!(app[0].digest.as_deref(), Some("D2024APP"));
+        assert_eq!(app[0].timestamp, "20240915120000");
+        assert_eq!(app[1].digest.as_deref(), Some("D2021APP"));
+        assert_eq!(app[1].timestamp, "20210620120000");
+        // js/utils.js group alone: three distinct digests
+        // (2020/2022/2024), keeps the newest two.
+        let utils_rows: Vec<CdxRow> = rows
+            .iter()
+            .filter(|r| r.original == "https://example.com/js/utils.js")
+            .cloned()
+            .collect();
+        let utils = select_snapshots(&utils_rows, "example.com", 25, 2, "https://web.archive.org");
+        assert_eq!(utils.len(), 2, "utils.js keeps 2: {utils:?}");
+        assert_eq!(utils[0].digest.as_deref(), Some("DUTILS2024"));
+        assert_eq!(utils[1].digest.as_deref(), Some("DUTILS2022"));
     }
 }

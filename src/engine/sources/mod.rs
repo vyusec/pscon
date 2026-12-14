@@ -12,6 +12,8 @@
 
 pub mod arquivo;
 pub mod commoncrawl;
+pub mod payload;
+pub mod rank;
 
 use std::sync::Arc;
 
@@ -32,6 +34,10 @@ pub struct SourceSnapshot {
     pub original_url: String,
     pub digest: Option<String>,
     pub status: u16,
+    /// Capture mimetype said javascript/ecmascript (discovery-time signal).
+    pub mime_is_js: bool,
+    /// Original URL ends in a JS extension (.js/.mjs/.cjs/.jsx).
+    pub has_js_extension: bool,
 }
 
 /// A historical JS provider. Implementations must:
@@ -45,12 +51,15 @@ pub struct SourceSnapshot {
 #[async_trait::async_trait]
 pub trait HistoricalSource: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Max distinct digests retained per URL group during selection
+    /// (`versions_per_url`, 1 = newest-only).
     async fn discover_js(
         &self,
         target: &Url,
         max_snapshots: usize,
         from_year: u32,
         to_year: u32,
+        versions_per_url: usize,
     ) -> Result<Vec<SourceSnapshot>>;
     async fn fetch_text(&self, snap: &SourceSnapshot) -> Result<String>;
 }
@@ -117,9 +126,17 @@ impl HistoricalSource for ArchiveClient {
         max_snapshots: usize,
         from_year: u32,
         to_year: u32,
+        versions_per_url: usize,
     ) -> Result<Vec<SourceSnapshot>> {
-        let snaps =
-            ArchiveClient::discover_js(self, target, max_snapshots, from_year, to_year).await?;
+        let snaps = ArchiveClient::discover_js(
+            self,
+            target,
+            max_snapshots,
+            from_year,
+            to_year,
+            versions_per_url,
+        )
+        .await?;
         Ok(snaps
             .into_iter()
             .map(|s| SourceSnapshot {
@@ -128,6 +145,8 @@ impl HistoricalSource for ArchiveClient {
                 original_url: s.original_url,
                 digest: s.digest,
                 status: s.status,
+                mime_is_js: s.mime_is_js,
+                has_js_extension: s.has_js_extension,
             })
             .collect())
     }
@@ -136,9 +155,15 @@ impl HistoricalSource for ArchiveClient {
         let archived = crate::engine::archive::ArchivedSnapshot {
             timestamp: snap.timestamp.clone(),
             original_url: snap.original_url.clone(),
-            replay_url: crate::engine::archive::replay_url(&snap.timestamp, &snap.original_url),
+            replay_url: crate::engine::archive::replay_url_at(
+                self.base.as_str(),
+                &snap.timestamp,
+                &snap.original_url,
+            ),
             status: snap.status,
             digest: snap.digest.clone(),
+            mime_is_js: snap.mime_is_js,
+            has_js_extension: snap.has_js_extension,
         };
         ArchiveClient::fetch_snapshot(self, &archived).await
     }
@@ -156,9 +181,12 @@ mod tests {
             original_url: "https://example.test/app.js".into(),
             digest: Some("D1".into()),
             status: 200,
+            mime_is_js: true,
+            has_js_extension: true,
         };
         assert_eq!(snap.source, "arquivo");
         assert_eq!(snap.status, 200);
+        assert!(snap.mime_is_js && snap.has_js_extension);
     }
 
     #[test]

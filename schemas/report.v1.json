@@ -8,7 +8,18 @@
     "schema_version": { "const": "1.0" },
     "scan": { "type": "object" },
     "assets": { "type": "array" },
-    "endpoints": { "type": "array" },
+    "endpoints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["origin", "archive_timestamp", "inferred_from"],
+        "properties": {
+          "origin": { "enum": ["live", "archive", "arquivo", "commoncrawl"] },
+          "archive_timestamp": { "type": ["string", "null"] },
+          "inferred_from": { "type": ["string", "null"] }
+        }
+      }
+    },
     "secrets": {
       "type": "array",
       "items": {

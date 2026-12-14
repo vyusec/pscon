@@ -27,7 +27,6 @@
 //! URL is scope-checked, stored, or fetched — credentials must never
 //! reach findings or logs.
 
-use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -43,6 +42,7 @@ use crate::engine::archive::{
     normalize_timestamp,
 };
 
+use super::rank::{Candidate, group_key, rank_candidates};
 use super::{HistoricalSource, SourceSnapshot};
 
 pub const ARQUIVO_HOST: &str = "arquivo.pt";
@@ -310,17 +310,23 @@ impl HistoricalSource for ArquivoClient {
     }
 
     /// Discover JS captures for `target`'s host tree, newest first.
-    /// Both CDX shapes are queried for the full `from_year..=to_year`
-    /// range (bounds passed as `from=`/`to=` `YYYYMMDDhhmmss`); if
-    /// nothing at all was retrieved and at least one query failed, the
-    /// error is explicit rather than an empty result masquerading as
-    /// "no captures".
+    /// The range is split into two-year windows (`archive::year_windows`,
+    /// newest first) and both CDX shapes are queried per window with
+    /// that window's `from=`/`to=` bounds (`YYYYMMDDhhmmss`): busy hosts
+    /// stay under the per-query row limit instead of losing the tail of
+    /// one oversized page. Descent stops once at least
+    /// `max(4 * max_snapshots, 500)` distinct canonical JS URLs have been
+    /// seen (only `is_js_row` rows whose original canonicalizes count;
+    /// canonicalization runs again in `select_rows`). If nothing at all was retrieved and at least one
+    /// query failed or was incomplete, the error is explicit rather
+    /// than an empty result masquerading as "no captures".
     async fn discover_js(
         &self,
         target: &Url,
         max_snapshots: usize,
         from_year: u32,
         to_year: u32,
+        versions_per_url: usize,
     ) -> Result<Vec<SourceSnapshot>> {
         let host = normalize_host(
             target
@@ -343,32 +349,55 @@ impl HistoricalSource for ArquivoClient {
         if from_year > to_year {
             bail!("invalid arquivo year range {from_year}..={to_year}");
         }
-        let (from, to) = window_bounds(from_year, to_year);
+        let windows = crate::engine::archive::year_windows(from_year, to_year);
         let base = host.strip_prefix("www.").unwrap_or(&host).to_string();
 
         let mut all_rows: Vec<ArqRow> = Vec::new();
         let mut incomplete = 0usize;
         let mut failed = 0usize;
-        for shape in [CdxShape::Mime, CdxShape::Extension] {
-            let url = self.build_cdx_url_at(&base, shape, &from, &to);
-            match self.fetch_cdx(&url, &host).await {
-                Ok((rows, complete)) => {
-                    debug!(host, shape = ?shape, rows = rows.len(), complete, "arquivo CDX");
-                    if !complete {
-                        incomplete += 1;
+        // Early stop after a window once discovery has ample distinct
+        // JS URLs to rank from. Counted on canonical forms of
+        // `is_js_row` rows (rows that fail canonicalization are dropped
+        // by `select_rows` anyway, so the count matches what selection
+        // can actually keep).
+        let stop_after = max_snapshots.saturating_mul(4).max(500);
+        for &(wfrom, wto) in &windows {
+            let (from, to) = window_bounds(wfrom, wto);
+            for shape in [CdxShape::Mime, CdxShape::Extension] {
+                let url = self.build_cdx_url_at(&base, shape, &from, &to);
+                match self.fetch_cdx(&url, &host).await {
+                    Ok((rows, complete)) => {
+                        debug!(host, wfrom, wto, shape = ?shape, rows = rows.len(), complete, "arquivo CDX window");
+                        if !complete {
+                            incomplete += 1;
+                        }
+                        all_rows.extend(rows);
                     }
-                    all_rows.extend(rows);
+                    Err(err) => {
+                        failed += 1;
+                        warn!(host, wfrom, wto, shape = ?shape, %err, "arquivo CDX window failed");
+                    }
                 }
-                Err(err) => {
-                    failed += 1;
-                    warn!(host, shape = ?shape, %err, "arquivo CDX failed");
-                }
+            }
+            let distinct: std::collections::HashSet<String> = all_rows
+                .iter()
+                .filter(|r| is_js_row(r))
+                .filter_map(|r| canonicalize_original(&r.original))
+                .collect();
+            if distinct.len() >= stop_after {
+                debug!(
+                    host,
+                    distinct = distinct.len(),
+                    stop_after,
+                    "arquivo CDX early stop: newest windows returned ample captures"
+                );
+                break;
             }
         }
         if all_rows.is_empty() && (failed > 0 || incomplete > 0) {
             bail!(
                 "arquivo CDX discovery for {host} retrieved nothing: \
-                 {failed} query(ies) failed, {incomplete} incomplete"
+                 {failed} window quer(ies) failed, {incomplete} incomplete"
             );
         }
         if failed > 0 || incomplete > 0 {
@@ -376,11 +405,12 @@ impl HistoricalSource for ArquivoClient {
                 host,
                 failed,
                 incomplete,
+                windows = windows.len(),
                 rows = all_rows.len(),
                 "arquivo CDX discovery partial"
             );
         }
-        let snaps = select_rows(&all_rows, &host, max_snapshots);
+        let snaps = select_rows(&all_rows, &host, max_snapshots, versions_per_url);
         debug!(host, snaps = snaps.len(), "arquivo snapshots selected");
         Ok(snaps)
     }
@@ -483,18 +513,33 @@ fn classify_cdx(status: u16, body: &[u8]) -> CdxOutcome {
 }
 
 fn is_js_row(row: &ArqRow) -> bool {
+    let (mime_is_js, has_js_extension) = js_certainty(row);
+    mime_is_js || has_js_extension
+}
+
+/// JS certainty components of one CDX row: `(mime_is_js,
+/// has_js_extension)` — the two signals `is_js_row` used to collapse
+/// into one bool, kept separate so selection can carry them into
+/// `SourceSnapshot` for ranking (plan Task 4).
+fn js_certainty(row: &ArqRow) -> (bool, bool) {
     let mime = row.mime.to_ascii_lowercase();
-    mime.contains("javascript") || mime.contains("ecmascript") || js_extension(&row.original)
+    let mime_is_js = mime.contains("javascript") || mime.contains("ecmascript");
+    (mime_is_js, js_extension(&row.original))
 }
 
 /// Merge CDX rows into the snapshots to hunt: HTTP-200 JS captures in
-/// the target host tree, newest capture per canonical URL, then deduped
-/// by content digest keeping the newest occurrence, sorted newest-first
-/// (URL tiebreak) and capped at `max_snapshots` (at least 1). Originals
-/// are canonicalized here, which strips any userinfo present in CDX
-/// rows before the URL is stored or scope-checked downstream.
-fn select_rows(rows: &[ArqRow], host: &str, max_snapshots: usize) -> Vec<SourceSnapshot> {
-    let mut best: HashMap<String, (String, String)> = HashMap::new();
+/// the target host tree, scored by `rank::rank_candidates` (keeps up to
+/// `versions_per_url` distinct digests per URL group, orders by
+/// score, capped at `max_snapshots`). Originals are canonicalized here,
+/// which strips any userinfo present in CDX rows before the URL is
+/// stored or scope-checked downstream; credentials never survive.
+fn select_rows(
+    rows: &[ArqRow],
+    host: &str,
+    max_snapshots: usize,
+    versions_per_url: usize,
+) -> Vec<SourceSnapshot> {
+    let mut cands: Vec<Candidate> = Vec::new();
     for row in rows {
         if row.status.trim() != "200" || !is_js_row(row) {
             continue;
@@ -508,33 +553,31 @@ fn select_rows(rows: &[ArqRow], host: &str, max_snapshots: usize) -> Vec<SourceS
         if !host_belongs(&original, host) {
             continue;
         }
-        let entry = best.entry(original).or_default();
-        if timestamp > entry.0 {
-            *entry = (timestamp, row.digest.clone());
-        }
-    }
-    let mut snaps: Vec<SourceSnapshot> = best
-        .into_iter()
-        .map(|(original_url, (timestamp, digest))| SourceSnapshot {
+        let (mime_is_js, has_js_extension) = js_certainty(row);
+        cands.push(Candidate {
             source: ORIGIN_ARQUIVO,
+            group_key: group_key(&original),
             timestamp,
-            original_url,
-            digest: (!digest.is_empty()).then_some(digest),
+            original_url: original,
+            digest: (!row.digest.is_empty()).then(|| row.digest.clone()),
+            mime_is_js,
+            has_js_extension,
+            capture_count: 1,
+            digest_group_size: 1,
+        });
+    }
+    rank_candidates(cands, current_year(), max_snapshots, versions_per_url)
+        .into_iter()
+        .map(|c| SourceSnapshot {
+            source: ORIGIN_ARQUIVO,
+            timestamp: c.timestamp,
+            original_url: c.original_url,
+            digest: c.digest,
             status: 200,
+            mime_is_js: c.mime_is_js,
+            has_js_extension: c.has_js_extension,
         })
-        .collect();
-    snaps.sort_by(|a, b| {
-        b.timestamp
-            .cmp(&a.timestamp)
-            .then_with(|| a.original_url.cmp(&b.original_url))
-    });
-    let mut seen_digests: HashSet<String> = HashSet::new();
-    snaps.retain(|s| match &s.digest {
-        Some(d) => seen_digests.insert(d.clone()),
-        None => true,
-    });
-    snaps.truncate(max_snapshots.max(1));
-    snaps
+        .collect()
 }
 
 /// Parse Arquivo NDJSON: one JSON object per non-empty line. Malformed
@@ -619,36 +662,63 @@ mod tests {
         // and the row is dropped rather than misparsed as 200.
         let body = br#"{"url":"https://example.test/a.js","timestamp":"20240101120000","mime":"text/javascript","status":200,"digest":"D1"}"#;
         let rows = parse_ndjson(body);
-        let snaps = select_rows(&rows, "example.test", 25);
+        let snaps = select_rows(&rows, "example.test", 25, 2);
         assert!(snaps.is_empty());
     }
 
     #[test]
     fn select_newest_per_url_strips_userinfo_and_dedupes_digest() {
         let rows = parse_ndjson(fixture_ndjson().as_bytes());
-        let snaps = select_rows(&rows, "example.test", 25);
-        // app.js: newest capture (2024) wins; userinfo row (2020, html
-        // mime but .js extension) canonicalizes to the same URL and
-        // loses on timestamp. Deduped: app.js + new.js only (SHARED
-        // digest keeps newest = new.js; old.js dropped). Evil host,
-        // css and 404 rows dropped.
-        let urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
+        let snaps = select_rows(&rows, "example.test", 25, 2);
+        // Scored selection (rank_candidates, DEFAULT_VERSIONS_PER_URL=2):
+        // - app.js keeps its two newest DISTINCT digests (2024/D2 and
+        //   2022/D1). The 2020 userinfo row (html mime but .js extension)
+        //   canonicalizes to the same URL/group and is the third distinct
+        //   digest, so it drops on the per-group version cap.
+        // - old.js is NO LONGER dropped: it shares the SHARED digest with
+        //   new.js, but under the new semantics digest dedupe is per
+        //   (URL group, digest), not across unrelated URLs. The shared
+        //   digest only feeds digest_group_size scoring (penalised, not
+        //   eliminated), so both old.js and new.js survive.
+        // - Evil host, css and 404 rows are still dropped by the existing
+        //   filters. Exact order is score-dependent (recency decays with
+        //   the current year), so assert the selected SET here.
+        let mut urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
+        urls.sort_unstable();
         assert_eq!(
             urls,
-            vec!["https://example.test/new.js", "https://example.test/app.js"],
+            vec![
+                "https://example.test/app.js",
+                "https://example.test/app.js",
+                "https://example.test/new.js",
+                "https://example.test/old.js",
+            ],
             "{urls:?}"
         );
-        assert_eq!(snaps[1].timestamp, "20240101120000");
-        assert_eq!(snaps[1].source, ORIGIN_ARQUIVO);
+        let mut app_ts: Vec<&str> = snaps
+            .iter()
+            .filter(|s| s.original_url.ends_with("/app.js"))
+            .map(|s| s.timestamp.as_str())
+            .collect();
+        app_ts.sort_unstable();
+        assert_eq!(
+            app_ts,
+            vec!["20220101120000", "20240101120000"],
+            "{app_ts:?}"
+        );
+        assert!(snaps.iter().all(|s| s.source == ORIGIN_ARQUIVO));
         // Credentials from the userinfo row never survive selection.
         for s in &snaps {
             assert!(!s.original_url.contains("pass@"), "{}", s.original_url);
             assert!(!s.original_url.contains("user:"), "{}", s.original_url);
         }
-        // Cap keeps newest entries.
-        let capped = select_rows(&rows, "example.test", 1);
+        // Cap keeps the top-scored entry: app.js 2024 (both JS signals,
+        // app-bundle path bonus, and a 3-timestamp capture group outweigh
+        // new.js's one-year recency edge).
+        let capped = select_rows(&rows, "example.test", 1, 2);
         assert_eq!(capped.len(), 1);
-        assert_eq!(capped[0].original_url, "https://example.test/new.js");
+        assert_eq!(capped[0].original_url, "https://example.test/app.js");
+        assert_eq!(capped[0].timestamp, "20240101120000");
     }
 
     #[test]
@@ -660,8 +730,62 @@ mod tests {
             "text/plain",
             "D2",
         )];
-        let snaps = select_rows(&rows, "example.test", 25);
+        let snaps = select_rows(&rows, "example.test", 25, 2);
         assert_eq!(snaps.len(), 1);
+    }
+
+    #[test]
+    fn js_certainty_splits_mime_and_extension_only_signals() {
+        let mime_only = row(
+            "20240101120000",
+            "https://example.test/bundle",
+            "200",
+            "application/javascript",
+            "DMIME",
+        );
+        let ext_only = row(
+            "20240101120000",
+            "https://example.test/legacy.js",
+            "200",
+            "text/plain",
+            "DEXT",
+        );
+        let both = row(
+            "20240101120000",
+            "https://example.test/app.js",
+            "200",
+            "Text/JavaScript",
+            "DBOTH",
+        );
+        assert_eq!(js_certainty(&mime_only), (true, false));
+        assert_eq!(js_certainty(&ext_only), (false, true));
+        assert_eq!(js_certainty(&both), (true, true));
+
+        // Both signal kinds still survive selection end-to-end, with the
+        // certainty flags carried onto the returned snapshots.
+        let snaps = select_rows(&[mime_only, ext_only, both], "example.test", 25, 2);
+        let urls: Vec<&str> = snaps.iter().map(|s| s.original_url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.test/app.js",
+                "https://example.test/bundle",
+                "https://example.test/legacy.js",
+            ],
+            "{urls:?}"
+        );
+        let by_url = |u: &str| {
+            snaps
+                .iter()
+                .find(|s| s.original_url == u)
+                .unwrap_or_else(|| panic!("missing snapshot for {u}"))
+        };
+        assert!(by_url("https://example.test/bundle").mime_is_js);
+        assert!(!by_url("https://example.test/bundle").has_js_extension);
+        assert!(!by_url("https://example.test/legacy.js").mime_is_js);
+        assert!(by_url("https://example.test/legacy.js").has_js_extension);
+        assert!(by_url("https://example.test/app.js").mime_is_js);
+        assert!(by_url("https://example.test/app.js").has_js_extension);
     }
 
     #[test]
