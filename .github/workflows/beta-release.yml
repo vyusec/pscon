@@ -2,13 +2,6 @@ name: Run beta release
 
 on:
   workflow_dispatch:
-    inputs:
-      base:
-        description: Stable version this beta is a preview of (kept numeric; the crate version on beta stays stable, only the tag carries -beta.N)
-        required: true
-        default: next-minor
-        type: choice
-        options: [next-minor, next-patch, next-major]
 
 permissions:
   contents: read
@@ -53,11 +46,10 @@ jobs:
         run: rustup show
       - name: Refuse empty beta releases
         id: version
-        env:
-          BASE_INPUT: ${{ inputs.base }}
         run: |
-          # The beta base is the next stable version above the latest stable
-          # tag; the counter N counts existing -beta.N tags for that base.
+          # Policy: beta always previews the NEXT PATCH above the latest
+          # stable main version (v0.1.2 -> v0.1.3-beta.N). The counter N
+          # counts existing -beta.N tags for that base.
           latest_stable="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
           if [ -z "$latest_stable" ]; then
             echo "::error::No stable release tag found; cut a stable release from main first."
@@ -65,11 +57,7 @@ jobs:
           fi
           core="${latest_stable#v}"
           IFS=. read -r major minor patch <<< "$core"
-          case "$BASE_INPUT" in
-            next-major) major=$((major + 1)); minor=0; patch=0 ;;
-            next-minor) minor=$((minor + 1)); patch=0 ;;
-            next-patch) patch=$((patch + 1)) ;;
-          esac
+          patch=$((patch + 1))
           base="v$major.$minor.$patch"
           count="$(git tag --list "${base}-beta.*" | grep -Ec "^${base}-beta\.[0-9]+$" || true)"
           n=$((count + 1))
