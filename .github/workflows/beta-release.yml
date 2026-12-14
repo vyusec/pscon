@@ -47,8 +47,8 @@ jobs:
       - name: Refuse empty beta releases
         id: version
         run: |
-          # Policy: beta always previews the NEXT MINOR above the latest
-          # stable main version (v0.1.2 -> v0.2.0-beta.N). The counter N
+          # Policy: beta always previews the NEXT PATCH above the latest
+          # stable main version (v0.1.2 -> v0.1.3-beta.N). The counter N
           # counts existing -beta.N tags for that base.
           latest_stable="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
           if [ -z "$latest_stable" ]; then
@@ -57,7 +57,7 @@ jobs:
           fi
           core="${latest_stable#v}"
           IFS=. read -r major minor patch <<< "$core"
-          minor=$((minor + 1)); patch=0
+          patch=$((patch + 1))
           base="v$major.$minor.$patch"
           count="$(git tag --list "${base}-beta.*" | grep -Ec "^${base}-beta\.[0-9]+$" || true)"
           n=$((count + 1))

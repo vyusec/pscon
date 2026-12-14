@@ -26,12 +26,12 @@ The `beta` branch is the integration line for upcoming features. It publishes
 release:
 
 1. Open Actions → **Run beta release** → **Run workflow**, select `beta`.
-   There is no version choice: beta always previews the **next minor**
+   There is no version choice: beta always previews the **next patch**
    above the latest stable main version (e.g. stable `v0.1.2` → betas
-   `v0.2.0-beta.1`, `v0.2.0-beta.2`, …). The workflow refuses to run from
+   `v0.1.3-beta.1`, `v0.1.3-beta.2`, …). The workflow refuses to run from
    any other branch.
 2. It runs the full CI suite, then tags the current `beta` commit
-   `vX.Y.Z-beta.N` (X.Y.Z = next minor above the latest stable tag, N =
+   `vX.Y.Z-beta.N` (X.Y.Z = next patch above the latest stable tag, N =
    1 + the number of existing betas for that base). Empty betas (no commits
    since the previous beta) are refused.
 3. It builds the CLI bundle and creates a GitHub **prerelease** with the
