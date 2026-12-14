@@ -25,18 +25,20 @@ The `beta` branch is the integration line for upcoming features. It publishes
 **beta versions only** — never to crates.io, and never as GitHub's "latest"
 release:
 
-1. Open Actions → **Run beta release** → **Run workflow**, select `beta`, and
-   choose the base version (`next-minor` default, or `next-patch` /
-   `next-major`). The workflow refuses to run from any other branch.
+1. Open Actions → **Run beta release** → **Run workflow**, select `beta`.
+   There is no version choice: beta always previews the **next minor**
+   above the latest stable main version (e.g. stable `v0.1.2` → betas
+   `v0.2.0-beta.1`, `v0.2.0-beta.2`, …). The workflow refuses to run from
+   any other branch.
 2. It runs the full CI suite, then tags the current `beta` commit
-   `vX.Y.Z-beta.N` (X.Y.Z = next stable above the latest stable tag, N =
+   `vX.Y.Z-beta.N` (X.Y.Z = next minor above the latest stable tag, N =
    1 + the number of existing betas for that base). Empty betas (no commits
    since the previous beta) are refused.
 3. It builds the CLI bundle and creates a GitHub **prerelease** with the
    `pscon-X.Y.Z-beta.N-<target>` tarball and checksum attached.
 
 ```bash
-gh workflow run beta-release.yml --repo vyusec/pscon --ref beta -f base=next-minor
+gh workflow run beta-release.yml --repo vyusec/pscon --ref beta
 ```
 
 The crate version on `beta` deliberately stays a stable number
