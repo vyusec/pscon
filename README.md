@@ -17,8 +17,16 @@ and CI.
 - Same-origin crawler and well-known file collection.
 - OXC-based JavaScript AST extraction, HTML/CSS/JSON/XML/GraphQL parsing.
 - Source-map recovery, including `sourcesContent` parsing.
+- Secret + PII hunting (emails, phones, Luhn cards, SSNs, IBANs, private IPs)
+  in live **and** archived (opt-in Wayback/archive.org, Arquivo.pt, and
+  Common Crawl) JavaScript, with a
+  smart verifier that separates browser-public client keys from real
+  credentials and optionally validates them live (read-only).
 - URL normalization, deduplication, and path-template clustering.
 - Passive secret detection with masked storage and reports.
+- Opt-in historical sources: hunt older JS snapshots served for the target
+  via Wayback (`--archive`), Arquivo.pt (`--arquivo`), and/or Common Crawl
+  (`--commoncrawl`), sharing one `--archive-max` cap.
 - Safe endpoint verification (`GET`/`HEAD`/`OPTIONS` by default).
 - Laya → Jev → GPT-6 Luna decision cascade with heuristics fallback.
 - Interactive recon console with ASCII welcome screen, scan setup, recent scans,
@@ -166,7 +174,7 @@ pscon bridge serve            Local WebSocket/HTTP bridge
 pscon bridge token            Print the extension bridge token
 pscon ingest <file>           Import a pscon snapshot or raw JSner export
 pscon report <scan-id>        Regenerate reports
-pscon diff <a> <b>            Compare two scans
+pscon diff <a> <b>            Compare two scans (--history: version-history summaries)
 pscon scans                   List recent scans
 pscon decisions test          Show providers and key availability
 pscon decisions setup-laya    Create the Python 3.12 Laya venv
@@ -182,8 +190,55 @@ pscon scan https://example.com \
   --depth 2 --max-pages 200 --max-assets 1000 \
   --no-decisions --no-verify --no-notify \
   --scope scope.txt \
-  --header "Authorization: Bearer ..." \
+  --header "Authorization: Bearer ***" \
   --cookie "session=..."
+```
+
+Archive + PII + live-verification flags:
+
+```bash
+# Hunt historical JS on web.archive.org too (opt-in, capped):
+pscon scan https://example.com --archive --archive-max 10 --no-decisions
+
+# Also query Arquivo.pt and Common Crawl. All enabled historical sources
+# share the single --archive-max cap; findings carry a per-source origin
+# label (archive / arquivo / commoncrawl). Candidates from all sources
+# are merged, deduped, and ranked by a quality score (recency, JS
+# certainty, path quality) before fetching; fetched payloads pass a
+# content gate (HTML/JSON/error bodies captured as .js are rejected
+# before hunting) and only payloads actually hunted consume the cap:
+pscon scan https://example.com --arquivo --commoncrawl --archive-max 10 --no-decisions
+
+# Ranking strategy: --archive-rank scored|newest (config
+# recon.historical_ranking, default "scored"). "newest" restores the
+# legacy per-source sequential newest-first hunt as a rollback:
+pscon scan https://example.com --archive --archive-rank newest --no-decisions
+
+# Distinct versions kept per URL: --archive-versions <n> (config
+# recon.historical_versions_per_url, default 2) keeps up to n distinct
+# digests per URL group:
+pscon scan https://example.com --archive --archive-versions 3 --no-decisions
+
+# Related-endpoint inference is OFF by default (config
+# recon.infer_related_endpoints=false, recon.max_inferred_endpoints=0);
+# both flags together enable it. Endpoints absent from every bundle are
+# inferred, verified live with safe methods only (GET conversion), and
+# stored with an inferred:<rule> provider plus evidence chain:
+pscon scan https://example.com --infer-related --max-inferred 10 --no-decisions
+
+# Also validate classified credentials live (read-only provider checks;
+# client-safe keys and PII are never sent):
+pscon scan https://example.com --archive --verify-secrets --no-decisions
+
+# Disable PII hunting:
+pscon scan https://example.com --no-pii
+
+# Every report also writes versions.json (+ versions.md) beside
+# report.json: per-URL-group version timelines with endpoint/secret
+# change events between captures (masked secret values only, safe to
+# share with AI providers). Opt out with --no-version-history or
+# recon.emit_version_history = false:
+pscon scan https://example.com --archive --no-version-history --no-decisions
 ```
 
 ## Configuration

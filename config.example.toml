@@ -19,6 +19,26 @@ max_pages = 200
 max_assets = 1000
 fetch_source_maps = true
 scan_secrets = true
+# Hunt PII (email/phone/card/SSN/IBAN/private IP) in JS/text, live + archived.
+scan_pii = true
+# Opt-in: validate classified credentials live against read-only provider
+# identity endpoints (GitHub/Stripe/Slack/OpenAI/SendGrid/Discord).
+# Client-safe keys (Firebase, Maps, anon JWTs…) and PII are never sent.
+verify_secrets = false
+# Max live secret verifications per scan (checkable candidates only;
+# only takes effect when verify_secrets is on).
+max_secret_verifications = 25
+# Opt-in: also hunt historical JS for this target on web.archive.org.
+archive_enabled = false
+# Opt-in: also hunt historical JS for this target on arquivo.pt.
+arquivo_enabled = false
+# Opt-in: also hunt historical JS for this target on Common Crawl.
+commoncrawl_enabled = false
+# Shared success cap across every enabled historical source
+# (archive/arquivo/commoncrawl); failed fetches do not consume it.
+archive_max_snapshots = 25
+# archive_from_year = 0
+# archive_to_year = 0
 verify = true
 safe_methods = ["GET", "HEAD", "OPTIONS"]
 rate_limit_per_host_ms = 120

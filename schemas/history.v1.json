@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ciatech.network/pscon/history.v1.json",
+  "title": "pscon version history",
+  "type": "object",
+  "required": ["schema_version", "scan_id", "generated_at", "timelines", "unattributed"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "scan_id": { "type": "string", "format": "uuid" },
+    "generated_at": { "type": "string" },
+    "timelines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["group_key", "versions", "endpoint_changes", "secret_changes"],
+        "properties": {
+          "group_key": { "type": "string" },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["timestamp", "origin", "sha256", "size"],
+              "properties": {
+                "timestamp": { "type": "string" },
+                "origin": { "enum": ["live", "archive", "arquivo", "commoncrawl"] },
+                "sha256": { "type": ["string", "null"] },
+                "size": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "endpoint_changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "method",
+                "methods_before",
+                "methods_after",
+                "normalized",
+                "path_template",
+                "from_version",
+                "to_version",
+                "role_before",
+                "role_after"
+              ],
+              "properties": {
+                "kind": { "enum": ["added", "removed", "method_changed", "role_changed"] },
+                "method": { "type": "string" },
+                "methods_before": { "type": "array", "items": { "type": "string" } },
+                "methods_after": { "type": "array", "items": { "type": "string" } },
+                "normalized": { "type": "string" },
+                "path_template": { "type": "string" },
+                "from_version": { "type": ["string", "null"] },
+                "to_version": { "type": ["string", "null"] },
+                "role_before": { "type": ["string", "null"] },
+                "role_after": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "secret_changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "rule_id", "masked_value", "exposure_class", "first_seen", "last_seen"],
+              "properties": {
+                "kind": { "enum": ["appeared", "disappeared", "persisted"] },
+                "rule_id": { "type": "string" },
+                "masked_value": { "type": "string" },
+                "exposure_class": { "type": "string" },
+                "first_seen": { "type": "string" },
+                "last_seen": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "unattributed": {
+      "type": "object",
+      "required": ["endpoints", "secrets"],
+      "properties": {
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["method", "normalized", "path_template", "origin", "archive_timestamp", "source_asset"],
+            "properties": {
+              "method": { "type": "string" },
+              "normalized": { "type": "string" },
+              "path_template": { "type": "string" },
+              "origin": { "type": "string" },
+              "archive_timestamp": { "type": ["string", "null"] },
+              "source_asset": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "rule_id", "masked_value", "exposure_class", "first_seen", "last_seen"],
+            "properties": {
+              "kind": { "enum": ["appeared", "disappeared", "persisted"] },
+              "rule_id": { "type": "string" },
+              "masked_value": { "type": "string" },
+              "exposure_class": { "type": "string" },
+              "first_seen": { "type": "string" },
+              "last_seen": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

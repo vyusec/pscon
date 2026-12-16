@@ -1,0 +1,5 @@
+{"url": "http://www.mozilla.org/__utm.js", "timestamp": "20080215024905", "mime": "application/x-javascript", "status": "200", "digest": "STO2EXAMPLEDIGEST00000000000000000="}
+{"url": "http://www.mozilla.org/__utm.js", "timestamp": "20090512031844", "mime": "application/x-javascript", "status": "200", "digest": "STO2EXAMPLEDIGEST00000000000000001="}
+{"url": "https://user:pass@example.org/userinfo.js", "timestamp": "20240101120000", "mime": "application/javascript", "status": "200", "digest": "USERINFOEXAMPLEDIGEST00000000000="}
+{"url": "https://example.org/style.css", "timestamp": "20240101120000", "mime": "text/css", "status": "200", "digest": "CSSEXAMPLEDIGEST0000000000000000="}
+{"url": "https://example.org/dead.js", "timestamp": "20240101120000", "mime": "application/javascript", "status": "404", "digest": "DEADEXAMPLEDIGEST00000000000000="}

@@ -48,6 +48,7 @@ fn endpoint(app: &App, name: &str, priority: f32) -> Endpoint {
         "id": Uuid::new_v4(), "scan_id": app.scan.as_ref().unwrap().id,
         "method": "GET", "url": format!("https://example.test/{name}"),
         "normalized": name, "path_template": name, "params": [], "source_asset": "https://example.test/app.js",
+        "origin": "live", "archive_timestamp": null, "inferred_from": null,
         "source_line": 42, "context": "fetch('/api')", "role": "api", "sensitivity": priority,
         "auth_required": true, "verify_safe": true, "priority": priority, "confidence": 0.9,
         "provider": "heuristic", "discovered_at": app.scan.as_ref().unwrap().started_at,
@@ -125,7 +126,7 @@ fn form_text_and_paste_cannot_trigger_global_actions() {
     let Modal::Form(form) = &a.modal else {
         panic!()
     };
-    assert_eq!(form.focus, 7);
+    assert_eq!(form.focus, 12);
 }
 #[test]
 fn cli_target_opens_prefilled_form_and_no_target_opens_welcome() {
@@ -305,8 +306,8 @@ async fn local_scan_form_to_results_history_and_four_report_exports() {
     form.fields[1] = Input::new("0");
     form.fields[2] = Input::new("1");
     form.fields[3] = Input::new("1");
-    form.toggles = [false; 3];
-    form.focus = 7;
+    form.toggles = [false; 8];
+    form.focus = 12;
     key(&mut a, KeyCode::Enter);
     assert!(a.scan_running);
     assert_eq!(a.screen, Screen::Overview);
@@ -463,7 +464,7 @@ async fn ctrl_enter_submits_from_toggle_without_changing_its_value() {
         panic!()
     };
     form.focus = 4;
-    form.toggles = [false; 3];
+    form.toggles = [false; 8];
     a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     assert!(a.scan_running);
     assert!(!a.scan_options.verify);
@@ -525,4 +526,75 @@ fn refined_form_uses_field_boxes_and_resize_prompt_is_clear() {
     let tiny = render(&mut a, 40, 10);
     assert!(tiny.contains("Resize terminal"), "{tiny}");
     assert!(tiny.contains("60 × 18"), "{tiny}");
+}
+#[test]
+fn form_toggles_round_trip_through_apply_and_reopen() {
+    let mut a = app();
+    // Distinct pattern so order mistakes are caught.
+    a.scan_options.verify = true;
+    a.scan_options.decisions = false;
+    a.scan_options.notify = true;
+    a.scan_options.archive_enabled = false;
+    a.scan_options.arquivo_enabled = true;
+    a.scan_options.commoncrawl_enabled = false;
+    a.scan_options.scan_pii = true;
+    a.scan_options.verify_secrets = false;
+    a.open_form(Some("https://example.test/".into()));
+    let Modal::Form(form) = &a.modal else {
+        panic!()
+    };
+    assert_eq!(
+        form.toggles,
+        [true, false, true, false, true, false, true, false]
+    );
+    // Flip every toggle, apply, reopen: toggles must reflect the new state.
+    let next = [false, true, false, true, false, true, false, true];
+    let mut scratch = a.scan_options.clone();
+    form.apply_toggles(&mut scratch);
+    // (form.toggles still holds the first pattern here)
+    assert_eq!(
+        (
+            scratch.verify,
+            scratch.decisions,
+            scratch.notify,
+            scratch.archive_enabled,
+            scratch.arquivo_enabled,
+            scratch.commoncrawl_enabled,
+            scratch.scan_pii,
+            scratch.verify_secrets
+        ),
+        (true, false, true, false, true, false, true, false)
+    );
+    let Modal::Form(form) = &mut a.modal else {
+        panic!()
+    };
+    form.toggles = next;
+    form.apply_toggles(&mut a.scan_options);
+    a.open_form(Some("https://example.test/".into()));
+    let Modal::Form(form) = &a.modal else {
+        panic!()
+    };
+    assert_eq!(form.toggles, next);
+}
+#[test]
+fn snapshot_scan_uses_config_defaults_not_form_toggles() {
+    let mut a = app();
+    // Operator enables the sensitive toggles in the manual form state.
+    a.scan_options.archive_enabled = true;
+    a.scan_options.arquivo_enabled = true;
+    a.scan_options.commoncrawl_enabled = true;
+    a.scan_options.verify_secrets = true;
+    a.config.recon.archive_enabled = false;
+    a.config.recon.arquivo_enabled = false;
+    a.config.recon.commoncrawl_enabled = false;
+    a.config.recon.verify_secrets = false;
+    let snapshot_options = crate::engine::ScanOptions::from_config(&a.config);
+    assert!(!snapshot_options.archive_enabled);
+    assert!(!snapshot_options.arquivo_enabled);
+    assert!(!snapshot_options.commoncrawl_enabled);
+    assert!(!snapshot_options.verify_secrets);
+    assert!(snapshot_options.scan_pii);
+    // And the config defaults themselves are the documented ones.
+    assert_eq!(a.config.recon.archive_max_snapshots, 25);
+    assert_eq!(a.config.recon.max_secret_verifications, 25);
 }

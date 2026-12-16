@@ -11,6 +11,15 @@ use url::Url;
 
 use super::{Extracted, add_endpoint, context_of, line_of, scan_raw};
 
+/// True when OXC parses the source without diagnostics (module goal).
+/// Historical payloads failing this AND lacking JS signals are
+/// treated as non-JS by the historical content gate.
+pub fn parses_as_javascript(source: &str) -> bool {
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    ret.diagnostics.is_empty()
+}
+
 pub fn parse(source: &str, base: &Url) -> Extracted {
     let mut out = Extracted::default();
     scan_raw(source, base, &mut out);

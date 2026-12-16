@@ -1,0 +1,14 @@
+[
+  {
+    "id": "CC-MAIN-2025-43",
+    "name": "October 2025 Archive",
+    "timegate": "https://index.commoncrawl.org/CC-MAIN-2025-43/",
+    "cdx-index": "https://index.commoncrawl.org/CC-MAIN-2025-43-index"
+  },
+  {
+    "id": "CC-MAIN-2019-09",
+    "name": "March 2019 Archive",
+    "timegate": "https://index.commoncrawl.org/CC-MAIN-2019-09/",
+    "cdx-index": "https://index.commoncrawl.org/CC-MAIN-2019-09-index"
+  }
+]

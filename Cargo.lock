@@ -2388,6 +2388,7 @@ dependencies = [
  "chrono",
  "clap",
  "directories",
+ "flate2",
  "futures-util",
  "hex",
  "ipnet",

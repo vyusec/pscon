@@ -8,8 +8,56 @@
     "schema_version": { "const": "1.0" },
     "scan": { "type": "object" },
     "assets": { "type": "array" },
-    "endpoints": { "type": "array" },
-    "secrets": { "type": "array" },
+    "endpoints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["origin", "archive_timestamp", "inferred_from"],
+        "properties": {
+          "origin": { "enum": ["live", "archive", "arquivo", "commoncrawl"] },
+          "archive_timestamp": { "type": ["string", "null"] },
+          "inferred_from": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "origin",
+          "archive_timestamp",
+          "original_url",
+          "exposure_class",
+          "exposure_reason",
+          "validation_status",
+          "validation_detail"
+        ],
+        "properties": {
+          "origin": { "enum": ["live", "archive", "arquivo", "commoncrawl"] },
+          "archive_timestamp": { "type": ["string", "null"] },
+          "original_url": { "type": ["string", "null"] },
+          "exposure_class": {
+            "enum": [
+              "client_safe",
+              "public_identifier",
+              "live_credential",
+              "likely_credential",
+              "session_token",
+              "jwt",
+              "pii",
+              "placeholder",
+              "unknown"
+            ]
+          },
+          "exposure_reason": { "type": "string" },
+          "validation_status": {
+            "enum": ["valid", "invalid", "unknown", "not_checked", "pending", "skipped_client_safe"]
+          },
+          "validation_detail": { "type": "string" }
+        }
+      }
+    },
     "verifications": { "type": "array" },
     "decisions": { "type": "array" },
     "stats": { "type": "object", "additionalProperties": { "type": "integer" } }
