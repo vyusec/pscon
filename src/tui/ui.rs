@@ -5,11 +5,10 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState, Tabs,
-        Wrap,
+        Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState, Wrap,
     },
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Theme — refined navy/cyan identity. Semantic colours are kept for status and risk only;
 /// everything else derives from TEXT → MUTED → FAINT so hierarchy reads at a glance.
@@ -20,9 +19,9 @@ const LINE: Color = Color::Rgb(42, 60, 82);
 const LINE_SOFT: Color = Color::Rgb(29, 42, 60);
 const TEXT: Color = Color::Rgb(226, 235, 245);
 const MUTED: Color = Color::Rgb(148, 166, 188);
-const FAINT: Color = Color::Rgb(102, 120, 142);
+const FAINT: Color = Color::Rgb(136, 155, 179);
 const CYAN: Color = Color::Rgb(79, 222, 219);
-const CYAN_DIM: Color = Color::Rgb(45, 145, 150);
+const CYAN_DIM: Color = Color::Rgb(65, 180, 185);
 const SELECTED: Color = Color::Rgb(16, 52, 71);
 const SELECTED_TEXT: Color = Color::Rgb(160, 240, 238);
 const AMBER: Color = Color::Rgb(249, 196, 94);
@@ -39,18 +38,11 @@ const LOGO: &str = r" ____  ____   ____ ___  _   _
 fn block(title: impl Into<String>) -> Block<'static> {
     Block::default()
         .title(format!(" {} ", title.into()))
+        .title_style(accent())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(LINE))
         .style(Style::default().fg(TEXT).bg(PANEL))
-}
-
-fn header_block() -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(CYAN_DIM))
-        .style(Style::default().fg(TEXT).bg(PANEL_RAISED))
 }
 
 fn accent() -> Style {
@@ -103,12 +95,12 @@ fn severity_style(severity: &str) -> Style {
 
 fn status_style(status: &str, running: bool) -> Style {
     if running {
-        return Style::default()
-            .fg(CYAN)
-            .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
+        return Style::default().fg(CYAN).add_modifier(Modifier::BOLD);
     }
     match status.to_lowercase().as_str() {
-        "completed" | "success" | "ok" => Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        "completed" | "success" | "ok" | "ready" => {
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD)
+        }
         "failed" | "error" => Style::default().fg(RED).add_modifier(Modifier::BOLD),
         "running" => Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
         _ => Style::default().fg(MUTED),
@@ -163,7 +155,7 @@ fn truncate(text: &str, width: usize) -> String {
         buf.push(c);
         used += w;
     }
-    if used < unicode_width::UnicodeWidthStr::width(text) && width >= 1 {
+    if used < text.width() && width >= 1 {
         // leave the last cell for an ellipsis when we actually truncated
         let mut out = String::new();
         let mut u = 0usize;
@@ -223,10 +215,10 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let layout = rows(
         area,
         [
-            Constraint::Length(3), // header
-            Constraint::Length(2), // tabs / breadcrumb
+            Constraint::Length(1), // header
+            Constraint::Length(1), // navigation
             Constraint::Min(1),    // body
-            Constraint::Length(3), // footer (status + 2 hint lines)
+            Constraint::Length(2), // status and context
         ],
     );
 
@@ -250,52 +242,56 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         "IDLE"
     };
-    let state_style = if app.scan_running {
-        Style::default()
-            .fg(BG)
-            .bg(CYAN)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(if app.scan.is_some() { GREEN } else { MUTED })
-            .add_modifier(Modifier::BOLD)
-    };
-    let target = target_label(app);
-    let bridge_label = if app.bridge_connected {
-        "JSner ● connected".to_string()
+    let wide = area.width >= 100;
+    let bridge = if app.bridge_connected {
+        "connected"
     } else if app.bridge_status.is_empty() || app.bridge_status == "bridge unavailable" {
-        "JSner ○ offline".to_string()
+        "offline"
+    } else if !wide && app.bridge_status.starts_with("listening on ") {
+        "listening"
     } else {
-        format!("JSner ○ {}", truncate(&app.bridge_status, 28))
+        &app.bridge_status
     };
-    let bridge_style = if app.bridge_connected {
+    let slots = cols(
+        area,
+        [
+            Constraint::Length(18),
+            Constraint::Min(1),
+            Constraint::Length(if wide { 38 } else { 17 }),
+        ],
+    );
+    frame.render_widget(
+        Block::default().style(Style::default().bg(PANEL_RAISED)),
+        area,
+    );
+    let brand = Line::from(vec![
+        Span::styled(" PSCON  ", accent()),
+        Span::styled(
+            format!("{state:<10}"),
+            status_style(state, app.scan_running),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(brand), slots[0]);
+    let title = truncate(&target_label(app), usize::from(slots[1].width));
+    frame.render_widget(
+        Paragraph::new(title).style(Style::default().fg(TEXT)),
+        slots[1],
+    );
+    let label = truncate(
+        &format!("JSner {bridge}"),
+        usize::from(slots[2].width.saturating_sub(2)),
+    );
+    let style = if app.bridge_connected {
         Style::default().fg(GREEN)
     } else {
         muted()
     };
-
-    let inner = inset(area, 1, 1);
-    let cols_row = cols(
-        inner,
-        [
-            Constraint::Length(7),  // brand
-            Constraint::Length(13), // state chip
-            Constraint::Min(0),     // target
-            Constraint::Length(30), // bridge
-        ],
+    frame.render_widget(
+        Paragraph::new(format!("{label} "))
+            .alignment(Alignment::Right)
+            .style(style),
+        slots[2],
     );
-    let line = Line::from(vec![
-        Span::styled(" PSCON ", accent()),
-        Span::styled(format!(" {state:<10}"), state_style),
-        Span::styled("  ", muted()),
-        Span::styled(
-            truncate(&target, cols_row[2].width as usize),
-            Style::default().fg(TEXT),
-        ),
-        Span::styled("   ", muted()),
-        Span::styled(bridge_label, bridge_style),
-    ]);
-    frame.render_widget(Paragraph::new(line).block(header_block()), area);
 }
 
 fn target_label(app: &App) -> String {
@@ -314,180 +310,132 @@ fn target_label(app: &App) -> String {
 }
 
 fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
-    match app.screen {
-        Screen::Home => {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("  Home", accent().bg(SELECTED)),
-                    Span::styled("    ", muted()),
-                    Span::styled("Recent scans", muted()),
-                    Span::styled("   ", muted()),
-                    Span::styled("Ctrl+P", Style::default().fg(CYAN)),
-                    Span::styled(" commands", muted()),
-                ])),
-                area,
-            );
-        }
-        Screen::History => {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("  Home", muted()),
-                    Span::styled("    ", muted()),
-                    Span::styled("Recent scans", accent().bg(SELECTED)),
-                    Span::styled("   ", muted()),
-                    Span::styled("Ctrl+P", Style::default().fg(CYAN)),
-                    Span::styled(" commands", muted()),
-                ])),
-                area,
-            );
-        }
-        _ => {
-            if area.width < 100 {
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(format!("  {}/6  ", app.screen.index().min(5) + 1), accent()),
-                        Span::styled(app.screen.title().to_string(), accent().bg(SELECTED)),
-                        Span::styled(format!("   ·   {}", tab_hint(app)), muted()),
-                    ])),
-                    area,
-                );
+    let home = matches!(app.screen, Screen::Home | Screen::History);
+    let line = if !home && area.width < 80 {
+        Line::from(vec![
+            Span::styled(
+                format!(" {}/6  {}", app.screen.index() + 1, app.screen.title()),
+                accent(),
+            ),
+            Span::styled("   Tab next  Shift+Tab back", muted()),
+        ])
+    } else {
+        let screens = if home {
+            &Screen::ALL[6..]
+        } else {
+            &Screen::ALL[..6]
+        };
+        let mut line = Line::default();
+        for &screen in screens {
+            let key = match screen {
+                Screen::Home => "h".to_string(),
+                Screen::History => "H".to_string(),
+                _ => (screen.index() + 1).to_string(),
+            };
+            let text = format!("{key} {}", screen.title());
+            line.push_span(" ");
+            line.push_span(if screen == app.screen {
+                Span::styled(format!("[{text}]"), selected_style())
             } else {
-                let titles: Vec<_> = Screen::ALL[..6]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let label = format!(" {} {} ", i + 1, s.title());
-                        if s.index() == app.screen.index() {
-                            Line::from(Span::styled(label, accent().bg(SELECTED)))
-                        } else {
-                            Line::from(Span::styled(label, muted()))
-                        }
-                    })
-                    .collect();
-                frame.render_widget(
-                    Tabs::new(titles)
-                        .select(app.screen.index().min(5))
-                        .style(muted())
-                        .highlight_style(accent().bg(SELECTED))
-                        .divider(" │ "),
-                    area,
-                );
-            }
+                Span::styled(format!(" {text} "), muted())
+            });
         }
-    }
-}
-
-fn tab_hint(app: &App) -> String {
-    match app.screen {
-        Screen::Overview => "Tab next · / search · Enter details".into(),
-        Screen::Endpoints => "Tab next · / search · Enter details".into(),
-        Screen::Secrets => "Tab next · / search · Enter details".into(),
-        Screen::Assets => "Tab next · / search · Enter details".into(),
-        Screen::Decisions => "Tab next · / search · Enter details".into(),
-        Screen::Report => "e export · s new scan · h home".into(),
-        Screen::Home | Screen::History => "Enter open · s new scan".into(),
-    }
+        line
+    };
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let foot = rows(
-        area,
-        [
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ],
-    );
-    // status line
-    let is_error = app.status.to_lowercase().contains("fail")
-        || app.status.to_lowercase().contains("error")
-        || app.status.to_lowercase().contains("could not");
-    let status_style = if is_error {
-        Style::default().fg(RED).add_modifier(Modifier::BOLD)
+    if !matches!(app.modal, Modal::None) {
+        return;
+    }
+    let foot = rows(area, [Constraint::Length(1), Constraint::Length(1)]);
+    let status = app.status.to_lowercase();
+    let error = ["fail", "error", "could not"]
+        .iter()
+        .any(|s| status.contains(*s));
+    let (prefix, style) = if error {
+        (
+            "  ! ",
+            Style::default().fg(RED).add_modifier(Modifier::BOLD),
+        )
     } else {
-        muted()
+        ("  • ", muted())
     };
-    let status_prefix = if is_error { "✗ " } else { "• " };
-    let status_text = format!("{}{}", status_prefix, app.status);
-    frame.render_widget(
-        Paragraph::new(truncate(&status_text, area.width as usize)).style(status_style),
-        foot[0],
-    );
-
-    if let Some(search) = &app.search {
-        let line = Line::from(vec![Span::styled("  /  ", accent()), Span::raw("")]);
-        frame.render_widget(Paragraph::new(line), foot[1]);
-        input(
-            frame,
-            search,
-            Rect::new(foot[1].x + 4, foot[1].y, foot[1].width.saturating_sub(4), 1),
-            true,
-        );
-        frame.render_widget(
-            Paragraph::new("Enter apply · Esc restore · Ctrl+U clear").style(faint()),
-            foot[2],
-        );
-    } else {
-        fn flatten(lines: Vec<Line<'static>>) -> Line<'static> {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for l in lines {
-                spans.extend(l.spans);
-            }
-            Line::from(spans)
-        }
-        let hints: Vec<Line<'static>> = match app.screen {
-            Screen::Home => vec![
-                hint_span("↑↓", "choose"),
-                hint_span("Enter", "open"),
-                hint_span("s", "new scan"),
-                hint_span("H", "history"),
-                hint_span("?", "help"),
-                hint_span("q", "quit"),
-            ],
-            Screen::Report => vec![
-                hint_span("e", "export"),
-                hint_span("s", "new scan"),
-                hint_span("h", "home"),
-                hint_span("Ctrl+P", "commands"),
-                hint_span("q", "quit"),
-            ],
-            Screen::History => vec![
-                hint_span("Enter", "open"),
-                hint_span("n", "scan target"),
-                hint_span("/", "search"),
-                hint_span("o", "sort"),
-                hint_span("O", "reverse"),
-                hint_span("r", "refresh"),
-            ],
-            _ => vec![
-                hint_span("Enter", "details"),
-                hint_span("/", "search"),
-                hint_span("o", "sort"),
-                hint_span("O", "reverse"),
-                hint_span("s", "new scan"),
-                hint_span("e", "export"),
-                hint_span("?", "help"),
-            ],
+    let message = truncate(&format!("{prefix}{}", app.status), usize::from(area.width));
+    frame.render_widget(Paragraph::new(message).style(style), foot[0]);
+    frame.render_widget(Block::default().style(Style::default().bg(PANEL)), foot[1]);
+    if let Some(editor) = &app.search {
+        let help = if area.width >= 80 {
+            "  Enter apply  Esc restore  Ctrl+U clear"
+        } else {
+            "  Enter apply  Esc restore"
         };
-        frame.render_widget(Paragraph::new(flatten(hints)), foot[1]);
-        let nav: Vec<Line<'static>> = vec![
-            hint_span("1–6", "views"),
-            hint_span("Tab", "next"),
-            hint_span("h", "home"),
-            hint_span("H", "history"),
-            hint_span("Ctrl+P", "commands"),
-        ];
-        frame.render_widget(Paragraph::new(flatten(nav)).style(faint()), foot[2]);
+        let fields = cols(
+            foot[1],
+            [
+                Constraint::Length(4),
+                Constraint::Min(1),
+                Constraint::Length(help.width() as u16),
+            ],
+        );
+        frame.render_widget(Paragraph::new("  / ").style(accent()), fields[0]);
+        input(frame, editor, fields[1], true);
+        frame.render_widget(Paragraph::new(help).style(muted()), fields[2]);
+    } else {
+        frame.render_widget(Paragraph::new(shortcuts(app, area.width)), foot[1]);
     }
 }
 
-fn hint_span(key: &str, action: &str) -> Line<'static> {
+fn shortcuts(app: &App, width: u16) -> Line<'static> {
+    let mut line = Line::default();
+    let mut pairs: Vec<(&'static str, &'static str)> = Vec::new();
+    match app.screen {
+        Screen::Home => pairs.extend([("↑↓", "choose"), ("Enter", "open"), ("Ctrl+P", "commands")]),
+        Screen::Report => {
+            if app.scan.is_some() && !app.scan_running && app.export.is_none() {
+                pairs.push(("e", "export"));
+            }
+            pairs.extend([("h", "home"), ("Ctrl+P", "commands")]);
+        }
+        screen => {
+            // Keep search and navigation stationary as the first row arrives.
+            let movement = hint_span("↑↓", "move");
+            let history = screen == Screen::History;
+            let enter = hint_span("Enter", if history { "open" } else { "details" });
+            let reserved = movement.width() + enter.width();
+            if app.view().selected.is_some() {
+                line.spans.extend(movement.spans);
+                if history && app.scan_running {
+                    line.push_span(Span::styled("  View only", muted()));
+                } else {
+                    line.spans.extend(enter.spans);
+                }
+            } else {
+                line.push_span(Span::styled("  No selection", muted()));
+            }
+            line.push_span(" ".repeat(reserved.saturating_sub(line.width())));
+            pairs.extend([("/", "search"), ("o", "sort")]);
+        }
+    }
+    pairs.extend([("?", "help"), ("q", "quit")]);
+    if !app.screen.headers().is_empty() {
+        pairs.extend([("Ctrl+P", "commands"), ("h", "home"), ("O", "reverse")]);
+    }
+    for (key, action) in pairs {
+        let hint = hint_span(key, action);
+        if line.width() + hint.width() > usize::from(width) {
+            break;
+        }
+        line.spans.extend(hint.spans);
+    }
+    line
+}
+
+fn hint_span(key: &'static str, action: &str) -> Line<'static> {
     Line::from(vec![
         Span::raw("  "),
-        Span::styled(
-            key.to_string(),
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(key, Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {action}"), muted()),
     ])
 }
@@ -495,280 +443,172 @@ fn hint_span(key: &str, action: &str) -> Line<'static> {
 // Home -------------------------------------------------------------------------
 
 fn home(frame: &mut Frame, app: &App, area: Rect) {
-    let compact = area.height < 14;
-    let content = inset(area, if area.width >= 100 { 4 } else { 1 }, 0);
-    let sections = rows(
-        content,
-        [
-            Constraint::Length(if compact {
-                2
-            } else if area.height < 20 {
-                6
-            } else {
-                7
-            }),
-            Constraint::Min(6),
-            Constraint::Length(if compact { 0 } else { 3 }),
-        ],
-    );
-
-    // logo + tagline
-    if compact {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("PSCON", accent()),
-                Span::styled("  Browser-assisted reconnaissance", muted()),
-            ])),
-            sections[0],
-        );
-    } else {
-        let mut lines: Vec<Line> = LOGO
-            .lines()
-            .map(|l| Line::from(Span::styled(l.to_string(), accent())))
-            .collect();
-        lines.push(Line::from(Span::styled(
-            "Browser-assisted reconnaissance console",
-            muted(),
-        )));
-        frame.render_widget(Paragraph::new(lines), sections[0]);
+    let split = area.width >= 100;
+    let banner = if area.height >= 20 { 6 } else { 0 };
+    let content = inset(popup(area, 110, banner + if split { 6 } else { 12 }), 2, 0);
+    let regions = rows(content, [Constraint::Length(banner), Constraint::Min(1)]);
+    if banner > 0 {
+        frame.render_widget(Paragraph::new(LOGO).style(accent()), regions[0]);
     }
-
-    let panes = if area.width >= 100 {
+    let panes = if split {
         cols(
-            sections[1],
-            [Constraint::Percentage(42), Constraint::Percentage(58)],
+            regions[1],
+            [
+                Constraint::Length(56),
+                Constraint::Length(3),
+                Constraint::Min(1),
+            ],
         )
     } else {
         rows(
-            sections[1],
+            regions[1],
             [
-                Constraint::Min(6),
-                Constraint::Length(if area.height < 22 { 0 } else { 5 }),
+                Constraint::Length(5),
+                Constraint::Length(1),
+                Constraint::Length(6),
             ],
         )
     };
-
-    // action menu with short descriptions
+    let resume = if app.scan_running {
+        "Return to Overview"
+    } else if app.history.is_empty() {
+        "No saved session"
+    } else {
+        "Open the newest session"
+    };
     let actions = [
-        ("New scan", "enter a target URL", "s"),
-        ("Recent scans", "open a saved scan", "H"),
-        ("Resume latest scan", "continue where you left off", "Enter"),
-        ("Help and shortcuts", "keys and workflow", "?"),
+        (
+            Action::NewScan,
+            "s",
+            if app.scan_running {
+                "Busy"
+            } else {
+                "Enter a URL"
+            },
+        ),
+        (Action::History, "H", "Browse saved sessions"),
+        (Action::Resume, "", resume),
+        (Action::Help, "?", "See all shortcuts"),
     ];
-    let menu: Vec<Line> = actions
-        .iter()
-        .enumerate()
-        .map(|(i, (label, desc, key))| {
-            let selected = app.home_selected == i;
-            let marker = if selected { "›" } else { " " };
-            let label_style = if selected {
-                Style::default()
-                    .fg(SELECTED_TEXT)
-                    .bg(SELECTED)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            let desc_style = if selected {
-                Style::default().fg(SELECTED_TEXT).bg(SELECTED)
-            } else {
-                faint()
-            };
-            Line::from(vec![
-                Span::styled(format!(" {marker} "), label_style),
-                Span::styled(format!("{label:<22}"), label_style),
-                Span::styled(format!("{desc:<28}"), desc_style),
-                Span::styled(
-                    format!("  {key}"),
-                    if selected { accent() } else { faint() },
-                ),
-            ])
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(menu).block(block("START HERE")), panes[0]);
-
-    // latest scan / status panel
-    let latest_lines = latest_scan_lines(app);
-    frame.render_widget(
-        Paragraph::new(latest_lines).block(block("LATEST SCAN")),
-        panes[1],
-    );
-
-    if sections[2].height > 0 {
-        let connected = app.bridge_connected;
-        let body = if connected {
-            vec![Line::from(vec![
-                Span::styled(
-                    "● JSner connected — snapshots start scans automatically.  ",
-                    Style::default().fg(GREEN),
-                ),
-                Span::styled("Press s for a manual target.", muted()),
-            ])]
+    let mut menu = vec![Line::styled("START HERE", label_style())];
+    for (i, (action, key, description)) in actions.into_iter().enumerate() {
+        let active = app.home_selected == i;
+        let marker = if active { "›" } else { " " };
+        let label = format!("{marker} {:<20}", action.label());
+        let line = if active {
+            Line::styled(
+                format!("{label}{key:>2}    {description}"),
+                selected_style(),
+            )
         } else {
-            vec![Line::from(vec![
-                Span::styled("○ JSner offline  ", muted()),
-                Span::styled(
-                    "Connect the browser extension to send snapshots, or press ",
-                    muted(),
-                ),
-                Span::styled("s", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled(" to enter a target URL.", muted()),
-            ])]
+            Line::from(vec![
+                Span::styled(label, Style::default().fg(TEXT)),
+                Span::styled(format!("{key:>2}    "), accent()),
+                Span::styled(description, muted()),
+            ])
         };
-        frame.render_widget(
-            Paragraph::new(body).block(block("GET CONNECTED")),
-            sections[2],
-        );
+        menu.push(line);
     }
+    frame.render_widget(Paragraph::new(menu), panes[0]);
+    let mut latest = vec![Line::styled("LATEST SCAN", label_style())];
+    latest.extend(latest_scan_lines(app, panes[2].width));
+    frame.render_widget(Paragraph::new(latest), panes[2]);
 }
 
-fn latest_scan_lines(app: &App) -> Vec<Line<'static>> {
-    match app.history.first() {
-        None => vec![
-            Line::from(Span::styled("No saved scans yet.", muted())),
-            Line::from(Span::styled(
-                "Enter a target to build your first asset inventory.",
-                faint(),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("s", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled("  new scan", muted()),
-                Span::styled(
-                    "    H",
-                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  history", muted()),
-            ]),
-        ],
-        Some(s) => {
-            let status = s.status.as_str();
-            vec![
-                Line::from(Span::styled(
-                    truncate(&s.target, 60),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(vec![
-                    Span::styled(format!("{status:<12}"), status_style(status, false)),
-                    Span::styled(
-                        s.started_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                        faint(),
-                    ),
-                ]),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{} endpoints", s.summary.endpoints),
-                        Style::default().fg(CYAN),
-                    ),
-                    Span::styled("   ·   ", faint()),
-                    Span::styled(
-                        format!("{} secrets", s.summary.secrets),
-                        if s.summary.secrets > 0 {
-                            Style::default().fg(RED).add_modifier(Modifier::BOLD)
-                        } else {
-                            muted()
-                        },
-                    ),
-                    Span::styled("   ·   ", faint()),
-                    Span::styled(format!("{} assets", s.summary.assets), muted()),
-                ]),
-                Line::from(Span::styled("Enter to open · H for all scans", faint())),
-            ]
+fn latest_scan_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(scan) = app.history.first() {
+        let status = scan.status.as_str();
+        lines.push(Line::styled(
+            truncate(&scan.target, usize::from(width)),
+            Style::default().fg(TEXT),
+        ));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{status:<12}"), status_style(status, false)),
+            Span::styled(
+                scan.started_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                muted(),
+            ),
+        ]));
+        let s = &scan.summary;
+        let results = format!("{} endpoints · {} secrets", s.endpoints, s.secrets);
+        let assets = format!("{} assets", s.assets);
+        let counts = format!("{results} · {assets}");
+        if counts.width() <= usize::from(width) {
+            lines.push(Line::styled(counts, muted()));
+            lines.push(Line::styled("H opens the full history.", faint()));
+        } else {
+            lines.push(Line::styled(results, muted()));
+            lines.push(Line::styled(assets, muted()));
         }
+    } else {
+        lines.push(Line::styled("No saved scans yet.", muted()));
     }
+    if app.bridge_connected {
+        lines.push(Line::styled(
+            "Connected: snapshots start scans.",
+            Style::default().fg(GREEN),
+        ));
+    }
+    lines
 }
 
 // Overview ---------------------------------------------------------------------
 
 fn overview(frame: &mut Frame, app: &mut App, area: Rect) {
-    let compact = area.height < 15;
     let parts = rows(
         area,
         [
-            Constraint::Length(if compact { 1 } else { 3 }),
-            Constraint::Length(if compact { 1 } else { 3 }),
+            Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Min(1),
         ],
     );
-    if compact {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" Assets ", accent()),
-                Span::raw(app.assets.len().to_string()),
-                Span::styled("  Endpoints ", accent()),
-                Span::raw(app.endpoints.len().to_string()),
-                Span::styled(
-                    "  Secrets ",
-                    if app.secrets.is_empty() {
-                        accent()
-                    } else {
-                        Style::default().fg(RED).add_modifier(Modifier::BOLD)
-                    },
-                ),
-                Span::raw(app.secrets.len().to_string()),
-                Span::styled("  Checks ", accent()),
-                Span::raw(app.verifications.len().to_string()),
-                Span::styled("  AI ", accent()),
-                Span::raw(app.decisions.len().to_string()),
-            ])),
-            parts[0],
-        );
+    let emphasis = if app.secrets.is_empty() {
+        accent()
     } else {
-        let cards = cols(parts[0], [Constraint::Ratio(1, 5); 5]);
-        let items: [(&str, usize, Style); 5] = [
-            ("ASSETS", app.assets.len(), accent()),
-            ("ENDPOINTS", app.endpoints.len(), accent()),
-            (
-                "SECRETS/PII",
-                app.secrets.len(),
-                if app.secrets.is_empty() {
-                    accent()
-                } else {
-                    Style::default().fg(RED).add_modifier(Modifier::BOLD)
-                },
-            ),
-            ("VERIFIED", app.verifications.len(), accent()),
-            ("DECISIONS", app.decisions.len(), accent()),
-        ];
-        for (i, (title, count, value_style)) in items.into_iter().enumerate() {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    count.to_string(),
-                    value_style.add_modifier(Modifier::BOLD),
-                )))
-                .block(block(title)),
-                cards[i],
-            );
-        }
-    }
-
-    let pct = if app.progress.is_finite() {
-        (app.progress.clamp(0., 1.) * 100.) as u32
-    } else {
-        0
+        Style::default().fg(RED).add_modifier(Modifier::BOLD)
     };
-    let gauge_label = format!("{} · {}%", app.stage, pct);
+    let metrics = [
+        ("ASSETS", app.assets.len(), accent()),
+        ("ENDPOINTS", app.endpoints.len(), accent()),
+        ("SECRETS/PII", app.secrets.len(), emphasis),
+        ("CHECKS", app.verifications.len(), accent()),
+        ("DECISIONS", app.decisions.len(), accent()),
+    ];
+    let slots = cols(parts[0], [Constraint::Ratio(1, 5); 5]);
+    for ((label, count, style), &slot) in metrics.into_iter().zip(slots.iter()) {
+        let value = truncate(
+            &count.to_string(),
+            usize::from(slot.width.saturating_sub(1)),
+        );
+        let lines = vec![
+            Line::styled(format!(" {label}"), muted()),
+            Line::styled(format!(" {value}"), style),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(PANEL)),
+            slot,
+        );
+    }
+    let progress = if app.progress.is_finite() {
+        app.progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct = (progress * 100.0) as u32;
+    let rail = cols(parts[1], [Constraint::Length(26), Constraint::Min(1)]);
+    let label = format!(" {} · {pct}%", truncate(&app.stage, 17));
+    frame.render_widget(Paragraph::new(label).style(label_style()), rail[0]);
     let gauge = Gauge::default()
+        .ratio(f64::from(progress))
+        .label("")
         .gauge_style(
             Style::default()
                 .fg(if app.scan_running { CYAN } else { CYAN_DIM })
                 .bg(LINE_SOFT),
-        )
-        .ratio(if app.progress.is_finite() {
-            app.progress.clamp(0., 1.) as f64
-        } else {
-            0.
-        })
-        .label(gauge_label);
-    frame.render_widget(
-        if compact {
-            gauge
-        } else {
-            gauge.block(block(format!("SCAN / {}", app.stage)))
-        },
-        parts[1],
-    );
+        );
+    frame.render_widget(gauge, inset(rail[1], 1, 0));
 
     let panels = if area.width >= 110 {
         cols(
@@ -835,33 +675,31 @@ fn table(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     if records.is_empty() {
-        let (head, body) = if filter.is_empty() {
+        let (head, hint) = if app.search.is_some() {
             (
-                "No results yet.".to_string(),
-                "Press s to start a scan, H for saved scans, or send a JSner snapshot.".to_string(),
+                if filter.is_empty() {
+                    "No results yet."
+                } else {
+                    "No matching results."
+                },
+                "Esc restores the previous filter.",
             )
+        } else if !filter.is_empty() {
+            (
+                "No matching results.",
+                "/ edits the search. Esc clears this filter.",
+            )
+        } else if app.screen == Screen::History {
+            ("No saved scans yet.", "h returns home.")
+        } else if app.scan_running {
+            ("No results yet.", "This view updates automatically.")
         } else {
-            (
-                "No matching results.".to_string(),
-                "Press / to edit the filter or Esc to clear it.".to_string(),
-            )
+            ("No results yet.", "H opens recent scans. h returns home.")
         };
         let lines = vec![
-            Line::from(Span::styled(
-                head,
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
             Line::from(""),
-            Line::from(Span::styled(body, muted())),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("s", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled(" new scan    ", muted()),
-                Span::styled("H", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled(" history    ", muted()),
-                Span::styled("/", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled(" search", muted()),
-            ]),
+            Line::styled(format!("  {head}"), label_style()),
+            Line::styled(format!("  {hint}"), muted()),
         ];
         frame.render_widget(Paragraph::new(lines).block(block(&title)), area);
         return;
@@ -1075,14 +913,27 @@ fn report(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                 ]),
                 Line::from(""),
-                Line::from(vec![
-                    Span::styled("e", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                    Span::styled("  regenerate all four reports", muted()),
-                ]),
+                Line::styled(
+                    if app.scan_running {
+                        "Available after completion."
+                    } else if app.export.is_some() {
+                        "Writing reports…"
+                    } else {
+                        "Report files"
+                    },
+                    label_style(),
+                ),
                 Line::from(""),
             ];
+            let path_width = usize::from(area.width.saturating_sub(15)); // borders, marker, label
             for (label, path) in files {
                 let exists = path.exists();
+                let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                let parent = truncate(
+                    &dir.to_string_lossy(),
+                    path_width.saturating_sub(filename.width() + 1),
+                );
+                let display = format!("{parent}{}{filename}", std::path::MAIN_SEPARATOR);
                 let mark = if exists { "●" } else { "○" };
                 let mark_style = if exists {
                     Style::default().fg(GREEN)
@@ -1095,7 +946,7 @@ fn report(frame: &mut Frame, app: &App, area: Rect) {
                         format!("{label:<10}"),
                         Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(path.display().to_string(), faint()),
+                    Span::styled(display, faint()),
                 ]));
             }
             if !app.export_message.is_empty() {
@@ -1114,19 +965,24 @@ fn report(frame: &mut Frame, app: &App, area: Rect) {
         }
         None => vec![
             Line::from(Span::styled(
-                "No scan available.",
+                if app.scan_running {
+                    "In progress."
+                } else {
+                    "No scan available."
+                },
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "Press s to start a scan or H to open saved results.",
+                if app.scan_running {
+                    "Available after completion."
+                } else {
+                    "H opens recent scans. h returns home."
+                },
                 muted(),
             )),
         ],
     };
-    frame.render_widget(
-        Paragraph::new(lines).block(block("REPORTS / e export")),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(block("Reports")), area);
 }
 
 // Inputs -----------------------------------------------------------------------
@@ -1135,22 +991,31 @@ fn input(frame: &mut Frame, value: &Input, area: Rect, focused: bool) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (text, cursor) = value.visible(area.width);
-    let style = if focused {
-        Style::default().fg(TEXT).bg(PANEL_RAISED)
-    } else {
-        Style::default().fg(TEXT).bg(PANEL)
-    };
-    frame.render_widget(Paragraph::new(text).style(style), area);
     if focused {
+        let (text, cursor) = value.visible(area.width);
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(TEXT).bg(PANEL_RAISED)),
+            area,
+        );
         frame.set_cursor_position((area.x + cursor.min(area.width.saturating_sub(1)), area.y));
+    } else {
+        let text = truncate(&value.text, area.width.into());
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(TEXT).bg(PANEL)),
+            area,
+        );
     }
 }
 
 fn field_block(title: &str, focused: bool) -> Block<'static> {
     let border = if focused { CYAN } else { LINE };
     Block::default()
-        .title(format!(" {} ", title))
+        .title(if focused {
+            format!(" › {title} ")
+        } else {
+            format!(" {title} ")
+        })
+        .title_style(if focused { accent() } else { label_style() })
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border))
@@ -1179,53 +1044,68 @@ fn wrap_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 
 // Modals -----------------------------------------------------------------------
 
+fn draw_form_fields(frame: &mut Frame, form: &Form, target: Rect, limits: Rect, feedback: Rect) {
+    let labels = [
+        "Target URL",
+        "Crawl depth",
+        "Maximum pages",
+        "Maximum assets",
+    ];
+    frame.render_widget(field_block(labels[0], form.focus == 0), target);
+    input(frame, &form.fields[0], inset(target, 1, 1), form.focus == 0);
+    let fields = cols(limits, [Constraint::Ratio(1, 3); 3]);
+    for (n, name) in ["Depth", "Pages", "Assets"].into_iter().enumerate() {
+        let focused = form.focus == n + 1;
+        let area = fields[n];
+        let editor = if limits.height == 3 {
+            frame.render_widget(field_block(name, focused), area);
+            inset(area, 1, 1)
+        } else {
+            let marker = if focused { "›" } else { " " };
+            let parts = cols(area, [Constraint::Length(9), Constraint::Min(1)]);
+            let label = format!("{marker} {name}");
+            frame.render_widget(
+                Paragraph::new(label).style(if focused { accent() } else { muted() }),
+                parts[0],
+            );
+            parts[1]
+        };
+        input(frame, &form.fields[n + 1], editor, focused);
+    }
+    let error = (0..form.errors.len())
+        .filter(|&i| !form.errors[i].is_empty())
+        .min_by_key(|&i| (i != form.focus, i));
+    if let Some(i) = error {
+        let message = format!("! {}: {}", labels[i], form.errors[i]);
+        frame.render_widget(
+            Paragraph::new(message).style(Style::default().fg(RED)),
+            feedback,
+        );
+    }
+}
+
 fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
     match &mut app.modal {
         Modal::None => {}
         Modal::Form(form) => {
-            let outer = popup(area, 84, 36);
+            let outer = popup(area, 84, 20);
             frame.render_widget(Clear, outer);
             frame.render_widget(block("NEW SCAN / session settings"), outer);
             let content = inset(outer, 2, 1);
-            let compact = content.height < 25;
-            let indices: Vec<usize> = if compact {
-                vec![if form.focus < 4 { form.focus } else { 0 }]
-            } else {
-                (0..4).collect()
-            };
-            let labels = [
-                "Target URL",
-                "Crawl depth",
-                "Maximum pages",
-                "Maximum assets",
-            ];
-            let mut y = content.y;
-            for i in indices {
-                let focused = form.focus == i;
-                let field_area = Rect::new(content.x, y, content.width, 3);
-                frame.render_widget(field_block(labels[i], focused), field_area);
-                let inner = inset(field_area, 1, 1);
-                input(frame, &form.fields[i], inner, focused);
-                if !form.errors[i].is_empty() {
-                    frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(
-                                "✗ ",
-                                Style::default().fg(RED).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(form.errors[i].clone(), Style::default().fg(RED)),
-                        ])),
-                        Rect::new(content.x + 1, y + 3, content.width.saturating_sub(1), 1),
-                    );
-                    y += 4;
-                } else {
-                    y += 3;
-                }
-                if !compact {
-                    y += 1;
-                }
-            }
-            // toggles as compact rows with a real checkbox feel
+            // 16 rows at the minimum height. Preserve the feedback slot even with no error.
+            let sections = rows(
+                content,
+                [
+                    Constraint::Length(3),                                        // target
+                    Constraint::Length(if content.height >= 18 { 3 } else { 1 }), // limits
+                    Constraint::Min(1),                                           // validation
+                    Constraint::Length(form.toggles.len() as u16),
+                    Constraint::Length(1), // gap
+                    Constraint::Length(1), // submit
+                    Constraint::Length(1), // help
+                ],
+            );
+            draw_form_fields(frame, form, sections[0], sections[1], sections[2]);
             let toggle_labels = [
                 "Safe endpoint verification",
                 "Decision providers",
@@ -1250,31 +1130,19 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     muted()
                 };
-                let row_area = Rect::new(content.x, y, content.width, 1);
+                let row = Rect::new(content.x, sections[3].y + i as u16, content.width, 1);
                 let marker = if focused { "›" } else { " " };
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{marker} {box_glyph} "), box_style),
-                        Span::styled(label.to_string(), label_style),
-                        Span::styled(
-                            if on { "  on" } else { "  off" },
-                            if on {
-                                Style::default().fg(GREEN)
-                            } else {
-                                faint()
-                            },
-                        ),
-                    ]))
-                    .style(if focused {
-                        Style::default().bg(PANEL_RAISED)
-                    } else {
-                        Style::default()
-                    }),
-                    row_area,
-                );
-                y += 1;
+                let state = if on { "on" } else { "off" };
+                let width = usize::from(row.width.saturating_sub(9));
+                let line = Line::from(vec![
+                    Span::styled(format!("{marker} "), accent()),
+                    Span::styled(format!("{box_glyph} "), box_style),
+                    Span::styled(format!("{label:<width$}"), label_style),
+                    Span::styled(format!("{state:>4}"), box_style),
+                ]);
+                let bg = if focused { SELECTED } else { PANEL };
+                frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), row);
             }
-            y += 1;
             let submit_focused = form.focus == 12;
             let submit_style = if app.scan_running {
                 faint()
@@ -1288,96 +1156,70 @@ fn modal(frame: &mut Frame, app: &mut App, area: Rect) {
             };
             let submit_text = if app.scan_running {
                 "  Scan in progress…  "
+            } else if submit_focused {
+                "  › Start scan  "
             } else {
-                "  ▶  Start scan  "
+                "    Start scan  "
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    submit_text.to_string(),
-                    submit_style,
-                ))),
-                Rect::new(content.x, y, content.width, 1),
-            );
-            frame.render_widget(
-                Paragraph::new("Tab / Shift+Tab focus · Space toggle · Ctrl+Enter start · Esc cancel · Ctrl+U clear · HTTP/HTTPS targets")
-                    .style(faint()),
-                Rect::new(content.x, y + 2, content.width, 1),
-            );
+            frame.render_widget(Paragraph::new(submit_text).style(submit_style), sections[5]);
+            let help = match form.focus {
+                0..=3 => "Tab/Shift+Tab focus · Ctrl+U clear · Esc cancel",
+                4..=11 => "Tab/Shift+Tab focus · Space toggle · Esc cancel",
+                _ => "Tab/Shift+Tab focus · Enter start · Esc cancel",
+            };
+            frame.render_widget(Paragraph::new(help).style(muted()), sections[6]);
         }
         Modal::Palette {
             input: editor,
             selected,
         } => {
-            let outer = popup(area, 72, 20);
+            let outer = popup(area, 72, 21);
             frame.render_widget(Clear, outer);
-            frame.render_widget(block("COMMANDS / Esc close"), outer);
+            frame.render_widget(block("COMMANDS"), outer);
             let content = inset(outer, 2, 1);
-            // search box
-            let search_area = Rect::new(content.x, content.y, content.width, 3);
-            frame.render_widget(field_block("Search", true), search_area);
-            input(frame, editor, inset(search_area, 1, 1), true);
-            let actions = App::palette_actions(editor);
-            let visible_h = content.height.saturating_sub(5) as usize;
-            // keep the selected row visible with a simple window
-            let mut start = *selected;
-            if visible_h > 0 {
-                if start >= visible_h {
-                    start = *selected + 1 - visible_h;
-                }
+            // Fit all commands even at 60×18; a compact prompt frees two rows.
+            let compact = content.height < 18;
+            let sections = rows(
+                content,
+                [
+                    Constraint::Length(if compact { 1 } else { 3 }),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                ],
+            );
+            let search = if compact {
+                let prompt = cols(sections[0], [Constraint::Length(9), Constraint::Min(1)]);
+                frame.render_widget(Paragraph::new(" Search").style(accent()), prompt[0]);
+                prompt[1]
             } else {
-                start = *selected;
-            }
+                frame.render_widget(field_block("Search", true), sections[0]);
+                inset(sections[0], 1, 1)
+            };
+            input(frame, editor, search, true);
+            let actions = App::palette_actions(editor);
+            let visible_h = usize::from(sections[1].height);
+            let start = (*selected).saturating_add(1).saturating_sub(visible_h);
             let lines: Vec<Line> = if actions.is_empty() {
-                vec![Line::from(Span::styled("  No matching commands", faint()))]
+                vec![Line::styled("  No matching commands", muted())]
             } else {
                 actions
                     .iter()
                     .enumerate()
                     .skip(start)
-                    .take(visible_h.max(1))
-                    .map(|(i, a)| {
-                        let is_sel = i == *selected;
-                        let label = a.label();
-                        if is_sel {
-                            Line::from(vec![
-                                Span::styled(
-                                    " › ",
-                                    Style::default()
-                                        .fg(SELECTED_TEXT)
-                                        .bg(SELECTED)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    format!("{label:<34}"),
-                                    Style::default()
-                                        .fg(SELECTED_TEXT)
-                                        .bg(SELECTED)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                            ])
+                    .take(visible_h)
+                    .map(|(i, action)| {
+                        if i == *selected {
+                            Line::styled(format!(" › {}", action.label()), selected_style())
                         } else {
-                            Line::from(vec![Span::raw("   "), Span::styled(label, muted())])
+                            Line::styled(format!("   {}", action.label()), muted())
                         }
                     })
                     .collect()
             };
-            frame.render_widget(
-                Paragraph::new(lines),
-                Rect::new(
-                    content.x,
-                    content.y + 4,
-                    content.width,
-                    content.height.saturating_sub(5),
-                ),
-            );
+            frame.render_widget(Paragraph::new(lines), sections[1]);
             frame.render_widget(
                 Paragraph::new("↑↓ move · Enter run · Esc close").style(faint()),
-                Rect::new(
-                    content.x,
-                    content.y + content.height.saturating_sub(1),
-                    content.width,
-                    1,
-                ),
+                sections[2],
             );
         }
         Modal::Details {
@@ -1483,7 +1325,7 @@ fn styled_body_lines(body: &str, width: u16) -> Vec<Line<'static>> {
         {
             // wrap value onto following lines if needed by falling back to plain wrap for long lines
             let combined = format!("{k}: {v}");
-            if (combined.chars().count() as u16) <= width {
+            if combined.width() <= usize::from(width) {
                 out.push(Line::from(vec![
                     Span::styled(format!("{k}: "), label_style()),
                     Span::styled(v.to_string(), Style::default().fg(TEXT)),
@@ -1552,7 +1394,7 @@ fn styled_help_lines(width: u16) -> Vec<Line<'static>> {
         )));
         for (key, desc) in *rows {
             let plain = format!("{key}  {desc}");
-            if (plain.chars().count() as u16) <= width {
+            if plain.width() <= usize::from(width) {
                 out.push(Line::from(vec![
                     Span::styled(
                         key.to_string(),
