@@ -111,6 +111,13 @@ that support that key combination. Text fields support cursor movement,
 Home/End, Delete/Backspace, Ctrl+U to clear, Unicode, and bracketed paste.
 Escape cancels the form without changing committed settings.
 
+The console needs at least 60 columns and 18 rows. At 80 columns or more,
+all six workspace tabs are visible. Narrower terminals show the active view
+and its number. On Home, use the arrows and Enter to open the highlighted
+action. The bottom row shows shortcuts for the current view; press `?` for
+the full list. In a form, `›` marks the focused control. Validation errors
+appear below the fields, one at a time, without moving the controls.
+
 | Key | Action |
 | --- | --- |
 | `s` | New scan form |
@@ -126,7 +133,7 @@ Escape cancels the form without changing committed settings.
 | `g` / `G`, Home / End | First / last result |
 | Page Up / Page Down | Move ten results; scroll in details |
 | `[` / `]` | Older / newer overview activity |
-| `n` | Start a new scan using the selected history target |
+| `n` | Open the new scan form with the selected history target filled in |
 | `r` | Reload current scan or refresh history |
 | `e` | Regenerate JSON, Markdown, HTML, and SARIF reports |
 | `?` | Help |

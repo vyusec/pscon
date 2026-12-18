@@ -598,3 +598,493 @@ fn snapshot_scan_uses_config_defaults_not_form_toggles() {
     assert_eq!(a.config.recon.archive_max_snapshots, 25);
     assert_eq!(a.config.recon.max_secret_verifications, 25);
 }
+
+#[test]
+fn help_title_has_explicit_contrast() {
+    use ratatui::style::Color;
+    let mut a = app();
+    key(&mut a, KeyCode::Char('?'));
+    let mut term = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    term.draw(|f| ui::draw(f, &mut a)).unwrap();
+    let buf = term.backend().buffer();
+    let x = (0..60u16).find(|&x| buf[(x, 0)].symbol() == "H").unwrap();
+    assert_eq!(buf[(x, 0)].fg, Color::Rgb(79, 222, 219));
+}
+
+#[test]
+fn single_line_header_keeps_the_right_edge() {
+    use ratatui::style::Modifier;
+    let mut a = app();
+    a.target = Some(Url::parse(&format!("https://example.test/{}", "a".repeat(120))).unwrap());
+    a.scan_running = true;
+    a.bridge_connected = true;
+    for w in [60, 80, 100, 140] {
+        let text = render(&mut a, w, 24);
+        let top = text.lines().next().unwrap();
+        assert!(top.starts_with(" PSCON  SCANNING"), "{top}");
+        assert!(
+            top.contains('…') && top.ends_with("JSner connected "),
+            "{top}"
+        );
+    }
+    let mut term = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    term.draw(|f| ui::draw(f, &mut a)).unwrap();
+    assert!(
+        !term.backend().buffer()[(8, 0)]
+            .modifier
+            .contains(Modifier::RAPID_BLINK)
+    );
+    a.bridge_connected = false;
+    a.bridge_status = "listening on 127.0.0.1:8787".into();
+    assert!(
+        render(&mut a, 60, 18)
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with("JSner listening ")
+    );
+    assert!(
+        render(&mut a, 100, 18)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("127.0.0.1:8787")
+    );
+}
+
+#[test]
+fn navigation_marks_the_current_destination_without_clipping() {
+    let mut a = app();
+    assert!(
+        render(&mut a, 60, 18)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("[h Home]")
+    );
+    key(&mut a, KeyCode::Char('H'));
+    assert!(
+        render(&mut a, 60, 18)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("[H Recent scans]")
+    );
+    key(&mut a, KeyCode::Char('6'));
+    for w in [60, 79] {
+        let t = render(&mut a, w, 18);
+        let nav = t.lines().nth(1).unwrap();
+        assert!(nav.contains("6/6  Report") && nav.contains("Shift+Tab back"));
+    }
+    for w in [80, 99, 100, 140] {
+        let t = render(&mut a, w, 18);
+        let nav = t.lines().nth(1).unwrap();
+        assert!(nav.contains("1 Overview") && nav.contains("[6 Report]"));
+    }
+    for &screen in &Screen::ALL[..6] {
+        key(&mut a, KeyCode::Tab);
+        let text = render(&mut a, 80, 18);
+        let nav = text.lines().nth(1).unwrap();
+        assert_eq!(nav.matches('[').count(), 1);
+        for (i, &tab) in Screen::ALL[..6].iter().enumerate() {
+            let label = format!("{} {}", i + 1, tab.title());
+            assert!(nav.contains(&label));
+            assert_eq!(nav.contains(&format!("[{label}]")), screen == tab);
+        }
+    }
+    key(&mut a, KeyCode::Tab);
+    assert!(
+        render(&mut a, 80, 18)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("[1 Overview]")
+    );
+}
+
+#[test]
+fn shortcut_groups_are_whole_and_contextual() {
+    let mut a = seeded();
+    let narrow = render(&mut a, 60, 18);
+    let row = narrow
+        .lines()
+        .find(|l| l.contains("Enter details"))
+        .unwrap();
+    assert_eq!(
+        row.trim_end(),
+        "  ↑↓ move  Enter details  / search  o sort  ? help  q quit"
+    );
+    let wide = render(&mut a, 80, 24);
+    assert!(wide.lines().any(|l| l.contains("q quit  Ctrl+P commands")));
+    key(&mut a, KeyCode::Char('H'));
+    a.scan_running = true;
+    let history = render(&mut a, 80, 24);
+    assert!(!history.lines().any(|l| l.contains("Enter open")));
+    key(&mut a, KeyCode::Char('6'));
+    assert!(
+        !render(&mut a, 80, 24)
+            .lines()
+            .any(|l| l.contains("q quit") && l.contains("e export"))
+    );
+}
+
+#[test]
+fn table_shortcuts_keep_their_columns_when_rows_arrive() {
+    let mut a = seeded();
+    let records = std::mem::take(&mut a.endpoints);
+    a.reconcile_selection();
+    let empty = render(&mut a, 80, 18);
+    a.endpoints = records;
+    a.reconcile_selection();
+    let populated = render(&mut a, 80, 18);
+    let hints = |s: &str| {
+        s.lines()
+            .last()
+            .unwrap()
+            .chars()
+            .skip_while(|&c| c != '/')
+            .collect::<String>()
+    };
+    assert!(!empty.contains("Enter details"));
+    assert!(populated.contains("Enter details"));
+    assert_eq!(hints(&empty), hints(&populated));
+}
+
+#[test]
+fn search_uses_the_last_row_and_preserves_body_and_status() {
+    let mut a = seeded();
+    a.status = "Test status".into();
+    let initial = render(&mut a, 60, 18);
+    assert!(initial.lines().nth(2).unwrap().contains("Endpoints"));
+    assert!(initial.lines().nth(16).unwrap().contains("Test status"));
+    key(&mut a, KeyCode::Char('/'));
+    a.on_paste("界é");
+    let mut term = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    term.draw(|f| ui::draw(f, &mut a)).unwrap();
+    let pos = term.get_cursor_position().unwrap();
+    assert_eq!((pos.x, pos.y), (7, 17));
+    a.on_paste(&"界".repeat(80));
+    let text = render(&mut a, 60, 18);
+    assert!(text.lines().nth(16).unwrap().contains("Test status"));
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .ends_with("Enter apply  Esc restore")
+    );
+    assert!(
+        render(&mut a, 80, 24)
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with("Ctrl+U clear")
+    );
+    key(&mut a, KeyCode::Esc);
+    assert_eq!(render(&mut a, 60, 18), initial);
+    key(&mut a, KeyCode::Char('?'));
+    assert!(!render(&mut a, 140, 45).contains("Enter details"));
+}
+
+#[test]
+fn home_shows_the_whole_menu_and_the_latest_region() {
+    let mut a = app();
+    for (w, h) in [(60, 18), (80, 24), (99, 24), (100, 18), (140, 45)] {
+        let text = render(&mut a, w, h);
+        assert!(
+            text.contains("› New scan             s    Enter a URL"),
+            "{text}"
+        );
+        assert!(text.contains("LATEST SCAN") && text.contains("No saved scans yet."));
+        let top = text.lines().find(|s| s.contains("START HERE")).unwrap();
+        assert_eq!(top.contains("LATEST SCAN"), w >= 100);
+        assert_eq!(text.contains("____  ____"), h >= 24);
+    }
+    key(&mut a, KeyCode::Down);
+    assert!(render(&mut a, 60, 18).contains("› Recent scans"));
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.screen, Screen::History);
+}
+
+#[test]
+fn home_does_not_advertise_enter_as_a_resume_shortcut() {
+    let mut a = seeded();
+    a.refresh_history();
+    a.history[0].target = format!("https://example.test/{}", "x".repeat(100));
+    a.history[0].summary.endpoints = 123;
+    a.history[0].summary.secrets = 12;
+    a.history[0].summary.assets = 123;
+    a.bridge_connected = true;
+    key(&mut a, KeyCode::Char('h'));
+    let text = render(&mut a, 100, 24);
+    assert!(
+        text.lines()
+            .any(|s| s.contains("example.test") && s.contains('…'))
+    );
+    assert!(text.contains("Connected: snapshots start scans."));
+    assert!(
+        text.contains("123 endpoints")
+            && text.contains("12 secrets")
+            && text.contains("123 assets")
+    );
+    assert!(!text.contains("Enter to open"));
+    key(&mut a, KeyCode::Enter);
+    assert!(matches!(a.modal, Modal::Form(_)));
+    key(&mut a, KeyCode::Esc);
+    assert!(!a.scan_running);
+}
+
+#[test]
+fn overview_has_aligned_counts_and_one_progress_row() {
+    let mut a = seeded();
+    key(&mut a, KeyCode::Char('1'));
+    for w in [60, 80, 109, 110, 140] {
+        let text = render(&mut a, w, 18);
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines[2].contains("ASSETS") && lines[2].contains("DECISIONS"));
+        assert!(lines[2].contains("SECRETS/PII"));
+        assert!(!lines[2].contains('╭'));
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            ["0", "2", "0", "0", "0"]
+        );
+        assert!(lines[4].contains("running · 0%"));
+        assert!(lines[5].contains("Overview") && text.contains("users"));
+    }
+    a.stage = "x".repeat(100);
+    for (progress, pct) in [(f32::NAN, "0%"), (-1.0, "0%"), (0.5, "50%"), (1.5, "100%")] {
+        a.progress = progress;
+        assert!(
+            render(&mut a, 60, 18)
+                .lines()
+                .nth(4)
+                .unwrap()
+                .contains(&format!("… · {pct}"))
+        );
+    }
+}
+
+#[test]
+fn empty_messages_follow_the_actual_escape_action() {
+    let mut a = app();
+    key(&mut a, KeyCode::Char('H'));
+    assert!(render(&mut a, 60, 18).contains("No saved scans yet."));
+    let mut a = seeded();
+    key(&mut a, KeyCode::Char('/'));
+    a.on_paste("never-matches");
+    let editing = render(&mut a, 60, 18);
+    assert!(editing.contains("Esc restores the previous filter."));
+    assert!(!editing.contains("Esc clears this filter."));
+    key(&mut a, KeyCode::Enter);
+    assert!(render(&mut a, 60, 18).contains("Esc clears this filter."));
+    key(&mut a, KeyCode::Esc);
+    assert!(render(&mut a, 60, 18).contains("users"));
+}
+
+#[test]
+fn palette_down_moves_the_marker_not_the_first_row() {
+    let mut a = app();
+    a.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    let before = render(&mut a, 60, 18);
+    let first = before
+        .lines()
+        .position(|l| l.contains("› New scan"))
+        .unwrap();
+    key(&mut a, KeyCode::Down);
+    let after = render(&mut a, 60, 18);
+    assert!(after.lines().nth(first).unwrap().contains("New scan"));
+    assert!(
+        after
+            .lines()
+            .nth(first + 1)
+            .unwrap()
+            .contains("› Recent scans")
+    );
+    for _ in 0..20 {
+        key(&mut a, KeyCode::Down);
+    }
+    let last = render(&mut a, 60, 18);
+    assert!(last.contains("› Quit") && last.contains("Help and shortcuts"));
+    let last_row = last.lines().position(|l| l.contains("› Quit")).unwrap();
+    key(&mut a, KeyCode::Up);
+    let up = render(&mut a, 60, 18);
+    assert!(
+        up.lines()
+            .nth(last_row - 1)
+            .unwrap()
+            .contains("› Help and shortcuts")
+    );
+    assert!(up.lines().nth(last_row).unwrap().contains("Quit"));
+    a.on_paste("no such command");
+    key(&mut a, KeyCode::Enter);
+    assert!(render(&mut a, 60, 18).contains("No matching commands"));
+    assert!(!a.should_quit);
+}
+
+#[test]
+fn validation_does_not_push_the_controls_down() {
+    let mut a = app();
+    key(&mut a, KeyCode::Char('s'));
+    for h in [18, 19, 20, 26, 27, 30, 36] {
+        let Modal::Form(form) = &mut a.modal else {
+            panic!()
+        };
+        form.errors = Default::default();
+        let before = render(&mut a, 60, h);
+        let Modal::Form(form) = &mut a.modal else {
+            panic!()
+        };
+        form.fields = std::array::from_fn(|_| Input::new("invalid"));
+        assert!(!form.validate());
+        let after = render(&mut a, 60, h);
+        assert!(after.contains("Target URL: Enter a full"));
+        for label in ["Safe endpoint verification", "Start scan", "Esc cancel"] {
+            let row = |t: &str| t.lines().position(|l| l.contains(label)).unwrap();
+            assert_eq!(row(&before), row(&after), "{label} at height {h}");
+        }
+    }
+    key(&mut a, KeyCode::Tab);
+    assert!(render(&mut a, 60, 18).contains("Crawl depth: Use a non-negative"));
+    key(&mut a, KeyCode::Esc);
+    assert!(a.target.is_none() && !a.scan_running);
+}
+
+#[test]
+fn all_form_fields_stay_visible_through_the_tab_cycle() {
+    let mut a = app();
+    a.open_form(Some("https://example.test/".into()));
+    for focus in 0..13 {
+        for (w, h) in [(60, 18), (60, 19), (60, 20), (80, 24), (140, 45)] {
+            let t = render(&mut a, w, h);
+            for label in [
+                "Target URL",
+                "https://example.test/",
+                "Depth",
+                "Pages",
+                "Assets",
+                "Start scan",
+                "Esc cancel",
+            ] {
+                assert!(t.contains(label), "{focus} {w}×{h}: {label}\n{t}");
+            }
+            if focus < 4 {
+                let name = ["Target URL", "Depth", "Pages", "Assets"][focus];
+                assert!(t.contains(&format!("› {name}")), "{t}");
+                assert!(t.contains("Ctrl+U clear"));
+            } else if focus < 12 {
+                assert!(t.contains("Space toggle") && (t.contains("› ▢") || t.contains("› ▣")));
+                let first = t
+                    .lines()
+                    .position(|l| l.contains("Safe endpoint verification"))
+                    .unwrap();
+                let current = t.lines().nth(first + focus - 4).unwrap();
+                assert!(
+                    current.contains("› ▢") || current.contains("› ▣"),
+                    "{current}"
+                );
+            } else {
+                assert!(t.contains("Enter start") && t.contains("› Start scan"));
+            }
+        }
+        key(&mut a, KeyCode::Tab);
+    }
+    assert!(matches!(&a.modal, Modal::Form(f) if f.focus == 0));
+}
+
+#[test]
+fn blurred_fields_use_the_full_width_and_keep_the_prefix() {
+    let mut a = app();
+    let prefix = "https://example.test/";
+    let exact = format!("{prefix}{}", "x".repeat(54 - prefix.len()));
+    a.open_form(Some(exact.clone()));
+    key(&mut a, KeyCode::Tab);
+    assert!(render(&mut a, 60, 18).contains(&exact));
+    key(&mut a, KeyCode::BackTab);
+    a.on_paste("extra");
+    key(&mut a, KeyCode::Tab);
+    assert!(
+        render(&mut a, 60, 18)
+            .lines()
+            .any(|line| line.contains(prefix) && line.contains('…'))
+    );
+    for i in 1..4 {
+        a.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        a.on_paste("123");
+        for h in [18, 20] {
+            let mut term = Terminal::new(TestBackend::new(60, h)).unwrap();
+            term.draw(|f| ui::draw(f, &mut a)).unwrap();
+            let pos = term.get_cursor_position().unwrap();
+            assert_eq!(pos.y, if h == 18 { 4 } else { 5 });
+            let buf = term.backend().buffer();
+            let value: String = (pos.x - 3..pos.x)
+                .map(|x| buf[(x, pos.y)].symbol())
+                .collect();
+            assert_eq!(value, "123");
+            assert_eq!((pos.x - 2) / 19, i - 1);
+        }
+        key(&mut a, KeyCode::Tab);
+    }
+}
+
+#[test]
+fn detail_tail_survives_a_real_backend_resize() {
+    let mut a = seeded();
+    let id = a.selected_record();
+    a.modal = Modal::Details {
+        title: "Notes".into(),
+        body: format!("Note: {}END", "界".repeat(30)),
+        scroll: 0,
+    };
+    let mut term = Terminal::new(TestBackend::new(140, 45)).unwrap();
+    for (w, h) in [(140, 45), (59, 18), (60, 17), (60, 18), (80, 24), (140, 45)] {
+        term.backend_mut().resize(w, h);
+        term.draw(|f| ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer();
+        let needle = if w < 60 || h < 18 {
+            "Resize terminal"
+        } else {
+            "END"
+        };
+        assert!(
+            (0..h).any(|y| (0..w)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains(needle)),
+            "missing {needle} at {w}×{h}"
+        );
+        assert!(matches!(a.modal, Modal::Details { .. }));
+    }
+    key(&mut a, KeyCode::Esc);
+    assert_eq!(a.selected_record(), id);
+}
+
+#[test]
+fn report_advertises_export_once_and_only_when_available() {
+    let mut empty = app();
+    key(&mut empty, KeyCode::Char('6'));
+    assert!(!render(&mut empty, 80, 24).contains("e export"));
+    let mut a = seeded();
+    key(&mut a, KeyCode::Char('6'));
+    let ready = render(&mut a, 60, 18);
+    assert_eq!(ready.matches("e export").count(), 1);
+    for kind in ["JSON", "Markdown", "HTML", "SARIF"] {
+        assert!(ready.contains(kind));
+    }
+    a.scan_running = true;
+    let busy = render(&mut a, 60, 18);
+    assert!(!busy.contains("e export") && !busy.contains("regenerate all four"));
+    assert!(busy.contains("Available after completion."));
+}
+
+#[tokio::test]
+async fn report_keeps_filenames_visible_and_hides_export_while_writing() {
+    let mut a = seeded();
+    a.config.general.data_dir = Some(std::path::PathBuf::from("long-directory/".repeat(10)));
+    key(&mut a, KeyCode::Char('6'));
+    a.export = Some(tokio::spawn(std::future::pending()));
+    let text = render(&mut a, 60, 18);
+    a.export.take().unwrap().abort();
+    assert!(text.contains("Writing reports…") && !text.contains("e export"));
+    for file in ["report.json", "report.md", "report.html", "report.sarif"] {
+        assert!(text.contains(file), "{file} missing: {text}");
+    }
+}
