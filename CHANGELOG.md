@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4 (2026-12-18)
+
+## What's Changed
+* feat(tui): simplify navigation and keep controls stable on resize by @vegeta2op in https://github.com/vyusec/pscon/pull/36
+
+
+**Full Changelog**: https://github.com/vyusec/pscon/compare/v0.1.3...v0.1.4
+
 ## 0.1.3 (2026-12-16)
 
 ## What's Changed
