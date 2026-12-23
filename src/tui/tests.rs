@@ -618,14 +618,17 @@ fn single_line_header_keeps_the_right_edge() {
     a.target = Some(Url::parse(&format!("https://example.test/{}", "a".repeat(120))).unwrap());
     a.scan_running = true;
     a.bridge_connected = true;
+    a.bridge_addr = Some("127.0.0.1:8788".parse().unwrap());
     for w in [60, 80, 100, 140] {
         let text = render(&mut a, w, 24);
         let top = text.lines().next().unwrap();
         assert!(top.starts_with(" PSCON  SCANNING"), "{top}");
-        assert!(
-            top.contains('…') && top.ends_with("JSner connected "),
-            "{top}"
-        );
+        let expected = if w >= 100 {
+            "JSner connected port 8788 "
+        } else {
+            "JSner port 8788 "
+        };
+        assert!(top.contains('…') && top.ends_with(expected), "{top}");
     }
     let mut term = Terminal::new(TestBackend::new(60, 18)).unwrap();
     term.draw(|f| ui::draw(f, &mut a)).unwrap();
@@ -636,12 +639,13 @@ fn single_line_header_keeps_the_right_edge() {
     );
     a.bridge_connected = false;
     a.bridge_status = "listening on 127.0.0.1:8787".into();
+    a.bridge_addr = Some("127.0.0.1:8787".parse().unwrap());
     assert!(
         render(&mut a, 60, 18)
             .lines()
             .next()
             .unwrap()
-            .ends_with("JSner listening ")
+            .ends_with("JSner port 8787 ")
     );
     assert!(
         render(&mut a, 100, 18)
@@ -650,6 +654,37 @@ fn single_line_header_keeps_the_right_edge() {
             .unwrap()
             .contains("127.0.0.1:8787")
     );
+}
+
+#[test]
+fn fallback_bridge_port_is_visible_in_header_and_status() {
+    let mut a = app();
+    let bridge = BridgeHandle {
+        addr: "127.0.0.1:8788".parse().unwrap(),
+        fallback_from: Some(8787),
+        token: "test".into(),
+        events: EventBus::new(8),
+        connected: Arc::new(AtomicBool::new(false)),
+    };
+
+    a.attach_bridge(&bridge);
+
+    assert_eq!(a.status, "Bridge port 8787 was in use; using 8788");
+    let narrow = render(&mut a, 60, 18);
+    assert!(narrow.contains("JSner port 8788 "), "{narrow}");
+    assert!(
+        narrow.contains("Bridge port 8787 was in use; using 8788"),
+        "{narrow}"
+    );
+    let wide = render(&mut a, 100, 18);
+    assert!(
+        wide.contains("JSner listening on 127.0.0.1:8788 "),
+        "{wide}"
+    );
+
+    a.bridge_connected = true;
+    let connected = render(&mut a, 60, 18);
+    assert!(connected.contains("JSner port 8788 "), "{connected}");
 }
 
 #[test]

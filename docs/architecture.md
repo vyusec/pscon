@@ -6,7 +6,7 @@ JSner v3 extension
   ├─ service worker: WebSocket control + HTTP ingest
   └─ popup: bridge pairing, deep scan
             │
-            │ 127.0.0.1:8787 (token + origin check)
+            │ 127.0.0.1:8787 or next free port (token + origin check)
             ▼
 pscon bridge (axum)
   ├─ POST /ingest          full browser snapshot

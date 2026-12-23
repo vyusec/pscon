@@ -17,9 +17,14 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+const BRIDGE_PORT_FALLBACK_ATTEMPTS: u16 = 100;
+
 #[derive(Clone)]
 pub struct BridgeHandle {
     pub addr: SocketAddr,
+    /// The configured port that was busy, or `None` when `addr` uses the
+    /// configured port (including `port = 0` OS-assigned ephemeral binds).
+    pub fallback_from: Option<u16>,
     pub token: String,
     pub events: EventBus,
     pub connected: Arc<AtomicBool>,
@@ -45,12 +50,11 @@ pub async fn start(config: &Config, events: EventBus) -> Result<BridgeHandle> {
         })
         .unwrap_or_else(generate_token);
     persist_token(&token)?;
-    let addr: SocketAddr = format!("{}:{}", config.bridge.bind, config.bridge.port)
+    let preferred: SocketAddr = format!("{}:{}", config.bridge.bind, config.bridge.port)
         .parse()
         .context("invalid bridge bind address")?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding bridge on {addr}"))?;
+    let (listener, fallback_from) =
+        bind_with_fallback(preferred, BRIDGE_PORT_FALLBACK_ATTEMPTS).await?;
     let addr = listener.local_addr()?;
     let connected = Arc::new(AtomicBool::new(false));
     let state = BridgeState {
@@ -68,7 +72,7 @@ pub async fn start(config: &Config, events: EventBus) -> Result<BridgeHandle> {
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state);
-    info!(%addr, "pscon bridge listening");
+    info!(%addr, ?fallback_from, "pscon bridge listening");
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
             warn!("bridge server stopped: {err}");
@@ -76,10 +80,43 @@ pub async fn start(config: &Config, events: EventBus) -> Result<BridgeHandle> {
     });
     Ok(BridgeHandle {
         addr,
+        fallback_from,
         token,
         events,
         connected,
     })
+}
+
+async fn bind_with_fallback(
+    preferred: SocketAddr,
+    max_attempts: u16,
+) -> Result<(TcpListener, Option<u16>)> {
+    let preferred_port = preferred.port();
+    let attempts = max_attempts.max(1);
+
+    for offset in 0..attempts {
+        let Some(port) = preferred_port.checked_add(offset) else {
+            break;
+        };
+        let mut candidate = preferred;
+        candidate.set_port(port);
+
+        match TcpListener::bind(candidate).await {
+            Ok(listener) => {
+                let fallback_from = (port != preferred_port).then_some(preferred_port);
+                return Ok((listener, fallback_from));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("binding bridge on {candidate}"));
+            }
+        }
+    }
+
+    let last_port = preferred_port.saturating_add(attempts.saturating_sub(1));
+    anyhow::bail!(
+        "binding bridge on {preferred}: ports {preferred_port}-{last_port} are all in use"
+    )
 }
 
 async fn health() -> impl IntoResponse {
@@ -409,4 +446,64 @@ fn persist_token(token: &str) -> Result<()> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_with_fallback_uses_next_free_port_when_preferred_is_busy() {
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let preferred = busy.local_addr().unwrap();
+
+        let (_listener, fallback_from) =
+            bind_with_fallback(preferred, BRIDGE_PORT_FALLBACK_ATTEMPTS)
+                .await
+                .unwrap();
+
+        assert_eq!(fallback_from, Some(preferred.port()));
+    }
+
+    #[tokio::test]
+    async fn bind_with_fallback_keeps_preferred_port_when_free() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let preferred = probe.local_addr().unwrap();
+        drop(probe);
+
+        let (listener, fallback_from) =
+            bind_with_fallback(preferred, BRIDGE_PORT_FALLBACK_ATTEMPTS)
+                .await
+                .unwrap();
+
+        assert_eq!(listener.local_addr().unwrap(), preferred);
+        assert_eq!(fallback_from, None);
+    }
+
+    #[tokio::test]
+    async fn bind_with_fallback_fails_after_window_is_exhausted() {
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let preferred = busy.local_addr().unwrap();
+
+        let error = bind_with_fallback(preferred, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("are all in use"), "{error}");
+        assert!(error.contains(&preferred.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bind_with_fallback_treats_port_zero_as_os_assigned() {
+        let preferred: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let (listener, fallback_from) =
+            bind_with_fallback(preferred, BRIDGE_PORT_FALLBACK_ATTEMPTS)
+                .await
+                .unwrap();
+
+        assert_eq!(fallback_from, None);
+        assert_ne!(listener.local_addr().unwrap().port(), 0);
+    }
 }

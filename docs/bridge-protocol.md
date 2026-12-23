@@ -7,7 +7,11 @@ pscon bridge serve
 # or automatically by `pscon tui`
 ```
 
-Default bind: `127.0.0.1:8787`.
+Default bind: `127.0.0.1:8787`. If `bridge.port` is already in use, pscon
+tries up to 100 consecutive ports starting at the configured port, never above
+65535, and reports the actual bind address in both CLI output and the TUI. The
+config file is not rewritten; set the same port in the JSner popup.
+`bridge.port = 0` keeps OS-assigned ephemeral port behavior.
 
 ## Authentication
 
