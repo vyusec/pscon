@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.4 (2026-12-18)
+
+## What's Changed
+* feat(tui): simplify navigation and keep controls stable on resize by @vegeta2op in https://github.com/vyusec/pscon/pull/36
+
+
+**Full Changelog**: https://github.com/vyusec/pscon/compare/v0.1.3...v0.1.4
+
+## 0.1.3 (2026-12-16)
+
+## What's Changed
+* ci(beta): add beta branch release lane publishing prereleases by @vegeta2op in https://github.com/vyusec/pscon/pull/23
+* fix(ci-beta): give tag-computation step id 'version' by @vegeta2op in https://github.com/vyusec/pscon/pull/24
+* ci(beta): always preview next patch above latest stable by @vegeta2op in https://github.com/vyusec/pscon/pull/33
+* feat(sources): scored historical-JS ranking, payload gate, inference, version history by @vegeta2op in https://github.com/vyusec/pscon/pull/34
+
+
+**Full Changelog**: https://github.com/vyusec/pscon/compare/v0.1.2...v0.1.3
+
 ## Unreleased
 
 - Multi-source historical hunting: opt-in Arquivo.pt (`--arquivo`) and

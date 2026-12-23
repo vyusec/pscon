@@ -405,7 +405,14 @@ async fn main() -> Result<()> {
                 let store = Store::open(&config.db_path())?;
                 let engine = Arc::new(ScanEngine::new(config.clone(), store, events.clone()));
                 let bridge = start_bridge(&config, events.clone()).await?;
-                println!("bridge listening on {}", bridge.addr);
+                if let Some(requested_port) = bridge.fallback_from {
+                    println!(
+                        "bridge listening on {} (port {requested_port} was in use)",
+                        bridge.addr
+                    );
+                } else {
+                    println!("bridge listening on {}", bridge.addr);
+                }
                 println!("websocket: ws://{}/ws?token={}", bridge.addr, bridge.token);
                 println!("ingest:    http://{}/ingest", bridge.addr);
                 println!("token:     {}", bridge.token);
