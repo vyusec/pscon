@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5 (2026-12-27)
+
+## What's Changed
+* fix(bridge): fall back to next free port and show it by @vegeta2op in https://github.com/vyusec/pscon/pull/45
+
+
+**Full Changelog**: https://github.com/vyusec/pscon/compare/v0.1.4...v0.1.5
+
 ## 0.1.4 (2026-12-18)
 
 ## What's Changed
