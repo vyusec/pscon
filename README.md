@@ -287,6 +287,11 @@ desktop = true
 ntfy_topic = ""
 ```
 
+`bridge.port` is the preferred port, not a hard requirement. If it is already in
+use, pscon tries up to 100 consecutive ports and shows the port actually bound in
+the CLI or TUI. The config file is not rewritten; enter the displayed port in the
+JSner popup.
+
 ## Laya
 
 Laya requires Python 3.10–3.13. Python 3.14 currently breaks `torch.compile` in

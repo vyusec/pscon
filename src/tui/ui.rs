@@ -244,13 +244,21 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     };
     let wide = area.width >= 100;
     let bridge = if app.bridge_connected {
-        "connected"
+        match (wide, app.bridge_addr) {
+            (true, Some(addr)) => format!("connected port {}", addr.port()),
+            (false, Some(addr)) => format!("port {}", addr.port()),
+            _ => "connected".into(),
+        }
     } else if app.bridge_status.is_empty() || app.bridge_status == "bridge unavailable" {
-        "offline"
-    } else if !wide && app.bridge_status.starts_with("listening on ") {
-        "listening"
+        "offline".into()
+    } else if !wide {
+        match app.bridge_addr {
+            Some(addr) => format!("port {}", addr.port()),
+            None if app.bridge_status.starts_with("listening on ") => "listening".into(),
+            None => app.bridge_status.clone(),
+        }
     } else {
-        &app.bridge_status
+        app.bridge_status.clone()
     };
     let slots = cols(
         area,

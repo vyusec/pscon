@@ -39,8 +39,7 @@ pub async fn run(
 ) -> Result<()> {
     let mut app = App::new(engine, store, events.clone(), config, target);
     if let Some(bridge) = &bridge {
-        app.bridge_status = format!("listening on {}", bridge.addr);
-        app.bridge_connected_flag = Some(bridge.connected.clone());
+        app.attach_bridge(bridge);
     }
     let mut terminal = ratatui::init();
     // This guard also runs on setup errors and unwinding.

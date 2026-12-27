@@ -1,4 +1,5 @@
 use super::*;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::task::JoinHandle;
 
@@ -242,6 +243,7 @@ pub(super) struct App {
     pub verifications: Vec<Verification>,
     pub decisions: Vec<DecisionRecord>,
     pub logs: Vec<String>,
+    pub bridge_addr: Option<SocketAddr>,
     pub bridge_connected: bool,
     pub bridge_connected_flag: Option<Arc<AtomicBool>>,
     pub bridge_status: String,
@@ -288,6 +290,7 @@ impl App {
             verifications: vec![],
             decisions: vec![],
             logs: vec!["Ready. Start a scan or send a snapshot from JSner.".into()],
+            bridge_addr: None,
             bridge_connected: false,
             bridge_connected_flag: None,
             bridge_status: "bridge unavailable".into(),
@@ -321,6 +324,18 @@ impl App {
             app.load_scan(scan);
         }
         app
+    }
+
+    pub fn attach_bridge(&mut self, bridge: &BridgeHandle) {
+        self.bridge_addr = Some(bridge.addr);
+        self.bridge_status = format!("listening on {}", bridge.addr);
+        self.bridge_connected_flag = Some(bridge.connected.clone());
+        if let Some(requested_port) = bridge.fallback_from {
+            self.status = format!(
+                "Bridge port {requested_port} was in use; using {}",
+                bridge.addr.port()
+            );
+        }
     }
     pub fn view(&self) -> &ViewState {
         &self.views[self.screen.index()]

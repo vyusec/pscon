@@ -47,6 +47,8 @@ include_third_party = false
 
 [bridge]
 bind = "127.0.0.1"
+# Preferred port. If busy, pscon tries up to 100 consecutive ports
+# and reports the port actually bound.
 port = 8787
 # token = "leave empty to generate one in the data directory"
 allowed_origins = ["chrome-extension://*", "moz-extension://*"]
